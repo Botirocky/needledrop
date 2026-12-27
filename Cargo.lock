@@ -1421,6 +1421,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "needledrop"
+version = "0.2.0"
+dependencies = [
+ "eframe",
+ "image",
+ "lofty",
+ "rfd",
+ "rodio",
+ "rustfft",
+ "serde",
+ "winresource",
+]
+
+[[package]]
 name = "nohash-hasher"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3689,20 +3703,6 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "synstructure",
-]
-
-[[package]]
-name = "zengo"
-version = "0.1.0"
-dependencies = [
- "eframe",
- "image",
- "lofty",
- "rfd",
- "rodio",
- "rustfft",
- "serde",
- "winresource",
 ]
 
 [[package]]

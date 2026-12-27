@@ -1,4 +1,4 @@
-name: Build és kiadás
+name: Build and release
 
 on:
   push:
@@ -28,23 +28,23 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deb
-      - name: Csomagolás
+      - name: Package
         run: |
-          mkdir -p dist/zengo
-          cargo deb --no-build --output dist/zengo-linux-amd64.deb
-          cp target/release/zengo packaging/linux/zengo.desktop packaging/linux/telepit.sh assets/zengo.png LICENSE assets/fonts/OFL.txt dist/zengo/
-          tar -C dist -czf dist/zengo-linux-x86_64.tar.gz zengo
-          rm -r dist/zengo
-      - name: Telepítési próba
+          mkdir -p dist/needledrop
+          cargo deb --no-build --output dist/needledrop-linux-amd64.deb
+          cp target/release/needledrop packaging/linux/needledrop.desktop packaging/linux/install.sh assets/needledrop.png LICENSE assets/fonts/OFL.txt dist/needledrop/
+          tar -C dist -czf dist/needledrop-linux-x86_64.tar.gz needledrop
+          rm -r dist/needledrop
+      - name: Test install
         run: |
-          sudo apt-get install -y ./dist/zengo-linux-amd64.deb
-          test -x /usr/bin/zengo
-          ! ldd /usr/bin/zengo | grep 'not found'
-          mkdir proba && tar -xzf dist/zengo-linux-x86_64.tar.gz -C proba
-          HOME=$PWD/proba/otthon ./proba/zengo/telepit.sh
-          test -x proba/otthon/.local/bin/zengo
-          HOME=$PWD/proba/otthon ./proba/zengo/telepit.sh --torol
-          test ! -e proba/otthon/.local/bin/zengo
+          sudo apt-get install -y ./dist/needledrop-linux-amd64.deb
+          test -x /usr/bin/needledrop
+          ! ldd /usr/bin/needledrop | grep 'not found'
+          mkdir trial && tar -xzf dist/needledrop-linux-x86_64.tar.gz -C trial
+          HOME=$PWD/trial/home ./trial/needledrop/install.sh
+          test -x trial/home/.local/bin/needledrop
+          HOME=$PWD/trial/home ./trial/needledrop/install.sh --uninstall
+          test ! -e trial/home/.local/bin/needledrop
       - uses: actions/upload-artifact@v4
         with:
           name: linux
@@ -60,23 +60,23 @@ jobs:
           rustup default stable
       - run: cargo test --release --locked
       - run: cargo build --release --locked
-      - name: Telepítő
+      - name: Installer
         shell: pwsh
         run: |
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-          & $iscc "/DAppVersion=$version" packaging\windows\zengo.iss
+          & $iscc "/DAppVersion=$version" packaging\windows\needledrop.iss
           if ($LASTEXITCODE -ne 0) { exit 1 }
-      - name: Telepítési próba
+      - name: Test install
         shell: pwsh
         run: |
-          $dir = "$env:RUNNER_TEMP\zengo-proba"
-          Start-Process -Wait dist\zengo-telepito-windows-x86_64.exe "/VERYSILENT /SUPPRESSMSGBOXES /CURRENTUSER /DIR=$dir"
-          if (-not (Test-Path "$dir\zengo.exe")) { throw "nem települt" }
+          $dir = "$env:RUNNER_TEMP\needledrop-trial"
+          Start-Process -Wait dist\needledrop-setup-windows-x86_64.exe "/VERYSILENT /SUPPRESSMSGBOXES /CURRENTUSER /DIR=$dir"
+          if (-not (Test-Path "$dir\needledrop.exe")) { throw "not installed" }
           Start-Process -Wait "$dir\unins000.exe" "/VERYSILENT /SUPPRESSMSGBOXES"
           Start-Sleep 3
-          if (Test-Path "$dir\zengo.exe") { throw "nem törlődött" }
+          if (Test-Path "$dir\needledrop.exe") { throw "not removed" }
       - uses: actions/upload-artifact@v4
         with:
           name: windows
@@ -97,7 +97,7 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp packaging/linux/telepit.sh dist/
+          cp packaging/linux/install.sh dist/
           cd dist
           sha256sum * > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" * --title "Zengő ${GITHUB_REF_NAME#v}" --generate-notes --verify-tag
+          gh release create "$GITHUB_REF_NAME" * --title "Needledrop ${GITHUB_REF_NAME#v}" --generate-notes --verify-tag

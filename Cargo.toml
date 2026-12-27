@@ -1,10 +1,10 @@
 [package]
-name = "zengo"
-version = "0.1.0"
+name = "needledrop"
+version = "0.2.0"
 authors = ["Botirocky"]
-description = "Zenelejátszó húzható hangszínszabályzóval, élő spektrummal és VU-mérőkkel"
+description = "Two-deck music player and mixing console with a draggable EQ on the live spectrum"
 license = "MIT"
-repository = "https://github.com/Botirocky/zengo"
+repository = "https://github.com/Botirocky/needledrop"
 readme = "README.md"
 edition = "2024"
 
@@ -31,8 +31,8 @@ priority = "optional"
 depends = "$auto, libgl1, libxkbcommon0"
 recommends = "xdg-desktop-portal"
 assets = [
-    ["target/release/zengo", "usr/bin/", "755"],
-    ["packaging/linux/zengo.desktop", "usr/share/applications/", "644"],
-    ["assets/zengo.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
-    ["assets/fonts/OFL.txt", "usr/share/doc/zengo/", "644"],
+    ["target/release/needledrop", "usr/bin/", "755"],
+    ["packaging/linux/needledrop.desktop", "usr/share/applications/", "644"],
+    ["assets/needledrop.png", "usr/share/icons/hicolor/256x256/apps/", "644"],
+    ["assets/fonts/OFL.txt", "usr/share/doc/needledrop/", "644"],
 ]

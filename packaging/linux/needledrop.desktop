@@ -1,11 +1,11 @@
 [Desktop Entry]
 Type=Application
-Name=Zengő
-GenericName=Zenelejátszó
-Comment=Zenelejátszó hangszínszabályzóval és élő spektrummal
-Exec=zengo %F
-Icon=zengo
+Name=Needledrop
+GenericName=Music Player
+Comment=Two-deck music player and mixing console
+Exec=needledrop %F
+Icon=needledrop
 Terminal=false
-StartupWMClass=zengo
+StartupWMClass=needledrop
 Categories=AudioVideo;Audio;Player;
 MimeType=audio/mpeg;audio/flac;audio/x-flac;audio/ogg;audio/x-vorbis+ogg;audio/wav;audio/x-wav;audio/mp4;audio/aac;audio/x-aiff;inode/directory;

@@ -1,17 +1,86 @@
-use crate::dsp::{Dsp, Shared};
+use crate::deck::{DeckShared, Stream, Strip};
+use crate::dsp::{Master, Shared};
 use rodio::cpal::ErrorKind;
-use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
+use rodio::{ChannelCount, Decoder, DeviceSinkBuilder, MixerDeviceSink, SampleRate, Source};
 use std::fs::File;
-use std::path::Path;
+use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
+struct Load {
+    deck: usize,
+    stream: Option<Stream>,
+    play: bool,
+    generation: u32,
+}
+
+pub struct Console {
+    strips: [Strip; 2],
+    master: Master,
+    loads: Receiver<Load>,
+    trash: Sender<Stream>,
+    rate: SampleRate,
+    right: Option<f32>,
+    tick: u32,
+}
+
+impl Iterator for Console {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        if let Some(r) = self.right.take() {
+            return Some(r);
+        }
+        if self.tick == 0 {
+            while let Ok(l) = self.loads.try_recv() {
+                if let Some(old) = self.strips[l.deck].swap(l.stream, l.play, l.generation) {
+                    let _ = self.trash.send(old);
+                }
+            }
+        }
+        self.tick = (self.tick + 1) % 64;
+        let (a, b) = (self.strips[0].run(), self.strips[1].run());
+        let [l, r] = self.master.run([a[0] + b[0], a[1] + b[1]]);
+        self.right = Some(r);
+        Some(l)
+    }
+}
+
+impl Source for Console {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> ChannelCount {
+        ChannelCount::new(2).unwrap()
+    }
+
+    fn sample_rate(&self) -> SampleRate {
+        self.rate
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
+}
+
+struct Recording {
+    path: PathBuf,
+    thread: JoinHandle<std::io::Result<()>>,
+}
+
 pub struct Engine {
-    device: MixerDeviceSink,
-    player: Option<Player>,
-    volume: f32,
+    _device: Option<MixerDeviceSink>,
     lost: Arc<AtomicBool>,
+    loads: Sender<Load>,
+    trash: Receiver<Stream>,
+    generation: [u32; 2],
+    recording: Option<Recording>,
+    pub decks: [Arc<DeckShared>; 2],
     pub shared: Arc<Shared>,
 }
 
@@ -28,89 +97,218 @@ impl Engine {
                 })
                 .open_sink_or_fallback()
             })
-            .map_err(|e| format!("Nem érhető el hangkimenet, csatlakoztass egyet, és nyomd meg a lejátszást ({e})"))?;
+            .map_err(|e| format!("No audio output, connect one and press play ({e})"))?;
         device.log_on_drop(false);
-        Ok(Self { device, player: None, volume: 0.8, lost, shared: Shared::new() })
+        let (mut engine, console) = Self::offline(device.config().sample_rate());
+        device.mixer().add(console);
+        engine._device = Some(device);
+        engine.lost = lost;
+        Ok(engine)
     }
 
-    pub fn load(&mut self, path: &Path, autoplay: bool) -> Result<Option<Duration>, String> {
-        self.player = None;
-        let file = File::open(path).map_err(|e| format!("Nem nyitható meg: {e}"))?;
-        let decoder = Decoder::try_from(file).map_err(|e| format!("Nem játszható le: {e}"))?;
+    pub fn offline(rate: SampleRate) -> (Self, Console) {
+        let shared = Shared::new();
+        let decks = [DeckShared::new(), DeckShared::new()];
+        let (loads, load_rx) = channel();
+        let (trash_tx, trash) = channel();
+        let console = Console {
+            strips: decks.clone().map(|d| Strip::new(d, rate.get())),
+            master: Master::new(shared.clone(), rate.get()),
+            loads: load_rx,
+            trash: trash_tx,
+            rate,
+            right: None,
+            tick: 0,
+        };
+        let engine = Self {
+            _device: None,
+            lost: Default::default(),
+            loads,
+            trash,
+            generation: [0; 2],
+            recording: None,
+            decks,
+            shared,
+        };
+        (engine, console)
+    }
+
+    pub fn load(&mut self, deck: usize, path: &Path, autoplay: bool) -> Result<Option<Duration>, String> {
+        let file = File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
+        let decoder = Decoder::try_from(file).map_err(|e| format!("Cannot play file: {e}"))?;
         let duration = decoder.total_duration();
-        let player = Player::connect_new(self.device.mixer());
-        player.set_volume(self.volume * self.volume);
-        if !autoplay {
-            player.pause();
-        }
-        player.append(Dsp::new(decoder, self.shared.clone()));
-        self.player = Some(player);
+        self.swap(deck, Some(Stream::new(decoder)), autoplay);
         Ok(duration)
+    }
+
+    pub fn eject(&mut self, deck: usize) {
+        self.swap(deck, None, false);
+    }
+
+    fn swap(&mut self, deck: usize, stream: Option<Stream>, play: bool) {
+        self.trash.try_iter().for_each(drop);
+        self.generation[deck] += 1;
+        self.decks[deck].cancel_seek();
+        self.decks[deck].playing.store(false, Ordering::Relaxed);
+        let _ = self.loads.send(Load { deck, stream, play, generation: self.generation[deck] });
+    }
+
+    fn ready(&self, deck: usize) -> bool {
+        self.decks[deck].generation.load(Ordering::Acquire) == self.generation[deck]
+    }
+
+    pub fn playing(&self, deck: usize) -> bool {
+        self.decks[deck].playing.load(Ordering::Relaxed)
+    }
+
+    pub fn play(&self, deck: usize, on: bool) {
+        if on && self.finished(deck) {
+            self.seek(deck, 0.0);
+        }
+        self.decks[deck].playing.store(on, Ordering::Relaxed);
+    }
+
+    pub fn finished(&self, deck: usize) -> bool {
+        self.ready(deck) && self.decks[deck].ended.load(Ordering::Acquire)
+    }
+
+    pub fn position(&self, deck: usize) -> f32 {
+        if self.ready(deck) { self.decks[deck].position() } else { 0.0 }
+    }
+
+    pub fn seek(&self, deck: usize, secs: f32) {
+        self.decks[deck].ended.store(false, Ordering::Relaxed);
+        self.decks[deck].request_seek(secs);
     }
 
     pub fn lost(&self) -> bool {
         self.lost.load(Ordering::Relaxed)
     }
 
-    pub fn stop(&mut self) {
-        self.player = None;
-        self.shared.clear_tap();
+    pub fn recording(&self) -> bool {
+        self.recording.is_some()
     }
 
-    pub fn toggle(&self) {
-        if let Some(p) = &self.player {
-            if p.is_paused() { p.play() } else { p.pause() }
-        }
+    pub fn record(&mut self, path: PathBuf) -> Result<(), String> {
+        let file = File::create(&path).map_err(|e| format!("Cannot record to {}: {e}", path.display()))?;
+        let rate = self.shared.rate.load(Ordering::Relaxed);
+        let (tx, rx) = channel();
+        let thread = std::thread::spawn(move || write_wav(file, rate, rx));
+        *self.shared.recorder.lock().unwrap() = Some(tx);
+        self.recording = Some(Recording { path, thread });
+        Ok(())
     }
 
-    pub fn playing(&self) -> bool {
-        self.player.as_ref().is_some_and(|p| !p.is_paused() && !p.empty())
-    }
-
-    pub fn loaded(&self) -> bool {
-        self.player.is_some()
-    }
-
-    pub fn finished(&self) -> bool {
-        self.player.as_ref().is_some_and(|p| p.empty())
-    }
-
-    pub fn position(&self) -> f32 {
-        self.player.as_ref().map_or(0.0, |p| p.get_pos().as_secs_f32())
-    }
-
-    pub fn seek(&self, secs: f32) -> Result<(), String> {
-        match &self.player {
-            Some(p) => p
-                .try_seek(Duration::from_secs_f32(secs.max(0.0)))
-                .map_err(|e| format!("Ebben a fájlban nem lehet tekerni: {e}")),
-            None => Ok(()),
-        }
-    }
-
-
-    pub fn set_volume(&mut self, v: f32) {
-        self.volume = v.clamp(0.0, 1.0);
-        if let Some(p) = &self.player {
-            p.set_volume(self.volume * self.volume);
-        }
+    pub fn stop_recording(&mut self) -> Option<Result<PathBuf, String>> {
+        let rec = self.recording.take()?;
+        *self.shared.recorder.lock().unwrap() = None;
+        Some(match rec.thread.join() {
+            Ok(Ok(())) => Ok(rec.path),
+            Ok(Err(e)) => Err(format!("Recording failed: {e}")),
+            Err(_) => Err("Recording failed".into()),
+        })
     }
 }
-#[cfg(test)]
-mod ideiglenes {
-    use super::*;
-    #[test]
-    fn tekeres() {
-        for f in crate::library::collect(vec!["/tmp/claude-1000/s/436102258683/scratchpad/zene".into()]) {
-            let t = crate::library::Track::read(f.clone());
-            let d = Decoder::try_from(File::open(&f).unwrap()).unwrap();
-            let (ch, r) = (d.channels().get() as f32, d.sample_rate().get() as f32);
-            let mut s = Dsp::new(d, Shared::new());
-            s.by_ref().take(1000).count();
-            let a = s.try_seek(Duration::from_secs_f32(2.0));
-            let n = s.by_ref().count() as f32 / ch / r;
-            let b = s.try_seek(Duration::from_secs_f32(1.0));
-            println!("TEK {:?} hossz {:?} elore {a:?} maradt {n:.2}s vissza-a-vegerol {b:?}", f.file_name().unwrap(), t.seconds);
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.stop_recording();
+    }
+}
+
+fn write_wav(file: File, rate: u32, rx: Receiver<Vec<[f32; 2]>>) -> std::io::Result<()> {
+    let mut out = BufWriter::new(file);
+    let header = |bytes: u32| {
+        let mut h = Vec::with_capacity(44);
+        h.extend(b"RIFF");
+        h.extend((36 + bytes).to_le_bytes());
+        h.extend(b"WAVEfmt ");
+        h.extend(16u32.to_le_bytes());
+        h.extend(1u16.to_le_bytes());
+        h.extend(2u16.to_le_bytes());
+        h.extend(rate.to_le_bytes());
+        h.extend((rate * 4).to_le_bytes());
+        h.extend(4u16.to_le_bytes());
+        h.extend(16u16.to_le_bytes());
+        h.extend(b"data");
+        h.extend(bytes.to_le_bytes());
+        h
+    };
+    out.write_all(&header(0))?;
+    let mut bytes = 0u32;
+    for block in rx {
+        if bytes > u32::MAX - 100_000 {
+            break;
         }
+        for s in block.iter().flatten() {
+            out.write_all(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes())?;
+            bytes += 2;
+        }
+    }
+    out.seek(SeekFrom::Start(0))?;
+    out.write_all(&header(bytes))?;
+    out.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deck::Param;
+
+    fn tone(path: &Path, hz: f32, secs: f32) {
+        let (tx, rx) = channel();
+        let block = (0..(48000.0 * secs) as usize)
+            .map(|i| [(std::f32::consts::TAU * hz * i as f32 / 48000.0).sin() * 0.3; 2])
+            .collect();
+        tx.send(block).unwrap();
+        drop(tx);
+        write_wav(File::create(path).unwrap(), 48000, rx).unwrap();
+    }
+
+    fn strength(out: &[f32], hz: f32) -> f32 {
+        let (mut re, mut im) = (0.0, 0.0);
+        for (i, s) in out.iter().step_by(2).enumerate() {
+            let (sin, cos) = (std::f32::consts::TAU * hz * i as f32 / 48000.0).sin_cos();
+            re += s * cos;
+            im += s * sin;
+        }
+        (re * re + im * im).sqrt() * 4.0 / out.len() as f32
+    }
+
+    #[test]
+    fn two_decks_mix_seek_end_and_record() {
+        let dir = std::env::temp_dir().join(format!("needledrop-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b, mix) = (dir.join("a.wav"), dir.join("b.wav"), dir.join("mix.wav"));
+        tone(&a, 500.0, 3.0);
+        tone(&b, 2000.0, 3.0);
+        let (mut engine, mut console) = Engine::offline(SampleRate::new(48000).unwrap());
+        engine.shared.set_volume(1.0);
+        engine.load(0, &a, true).unwrap();
+        engine.load(1, &b, true).unwrap();
+        engine.record(mix.clone()).unwrap();
+        let mut pull = |n: usize| console.by_ref().take(n * 2).collect::<Vec<f32>>();
+        pull(24000);
+        let both = pull(9600);
+        assert!((strength(&both, 500.0) - 0.3).abs() < 0.02 && (strength(&both, 2000.0) - 0.3).abs() < 0.02);
+        assert!((engine.position(0) - 0.7).abs() < 0.01, "{}", engine.position(0));
+
+        engine.decks[1].set(Param::Cross, 0.0);
+        pull(9600);
+        let only = pull(9600);
+        assert!(strength(&only, 2000.0) < 0.001 && strength(&only, 500.0) > 0.28);
+
+        engine.seek(0, 2.8);
+        assert!((engine.position(0) - 2.8).abs() < 0.001);
+        pull(48000 * 3);
+        assert!(engine.finished(0) && !engine.playing(0));
+        engine.play(0, true);
+        pull(4800);
+        assert!(engine.position(0) < 0.2 && engine.playing(0));
+
+        assert_eq!(engine.stop_recording().unwrap().unwrap(), mix);
+        let taped = Decoder::try_from(File::open(&mix).unwrap()).unwrap().count() / 2;
+        assert!(taped > 48000 * 3 && taped < 48000 * 5, "{taped}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

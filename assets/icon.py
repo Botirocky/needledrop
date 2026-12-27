@@ -28,5 +28,5 @@ d.line([at(0.2, 60), at(0.2, r + 20)], fill=(40, 35, 30), width=24)
 d.rounded_rectangle((120, 736, S - 120, S - 208), 72, fill=(236, 164, 62))
 d.rectangle((120, 736, S - 120, 760), fill=(236, 164, 62))
 here = Path(__file__).parent
-img.resize((256, 256), Image.LANCZOS).save(here / "zengo.png")
-img.save(here / "zengo.ico", sizes=[(s, s) for s in (16, 24, 32, 48, 64, 128, 256)])
+img.resize((256, 256), Image.LANCZOS).save(here / "needledrop.png")
+img.save(here / "needledrop.ico", sizes=[(s, s) for s in (16, 24, 32, 48, 64, 128, 256)])

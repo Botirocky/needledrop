@@ -76,7 +76,7 @@ impl Spectrum {
             let tail = &self.frames[FFT - 2048..];
             for (c, slot) in vu.iter_mut().enumerate() {
                 let rms = (tail.iter().map(|s| s[c] * s[c]).sum::<f32>() / tail.len() as f32).sqrt();
-                *slot = needle(20.0 * rms.max(1e-9).log10() + 18.0);
+                *slot = needle(20.0 * rms.max(1e-9).log10() + 11.0);
             }
         }
         let rise = 1.0 - (-dt / 0.018).exp();
