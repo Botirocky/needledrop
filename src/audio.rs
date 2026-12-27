@@ -1,7 +1,9 @@
 use crate::dsp::{Dsp, Shared};
+use rodio::cpal::ErrorKind;
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
 use std::fs::File;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,15 +11,26 @@ pub struct Engine {
     device: MixerDeviceSink,
     player: Option<Player>,
     volume: f32,
+    lost: Arc<AtomicBool>,
     pub shared: Arc<Shared>,
 }
 
 impl Engine {
     pub fn new() -> Result<Self, String> {
-        let mut device = DeviceSinkBuilder::open_default_sink()
-            .map_err(|e| format!("Nem érhető el hangkimenet: {e}"))?;
+        let lost = Arc::new(AtomicBool::new(false));
+        let flag = lost.clone();
+        let mut device = DeviceSinkBuilder::from_default_device()
+            .and_then(|b| {
+                b.with_error_callback(move |e: rodio::cpal::Error| {
+                    if matches!(e.kind(), ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated) {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                })
+                .open_sink_or_fallback()
+            })
+            .map_err(|e| format!("Nem érhető el hangkimenet, csatlakoztass egyet, és nyomd meg a lejátszást ({e})"))?;
         device.log_on_drop(false);
-        Ok(Self { device, player: None, volume: 0.8, shared: Shared::new() })
+        Ok(Self { device, player: None, volume: 0.8, lost, shared: Shared::new() })
     }
 
     pub fn load(&mut self, path: &Path, autoplay: bool) -> Result<Option<Duration>, String> {
@@ -33,6 +46,10 @@ impl Engine {
         player.append(Dsp::new(decoder, self.shared.clone()));
         self.player = Some(player);
         Ok(duration)
+    }
+
+    pub fn lost(&self) -> bool {
+        self.lost.load(Ordering::Relaxed)
     }
 
     pub fn stop(&mut self) {

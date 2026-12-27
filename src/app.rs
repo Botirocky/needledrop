@@ -80,6 +80,7 @@ pub struct Zengo {
     generation: u64,
     reading: usize,
     controls_height: f32,
+    resume: f32,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
 }
@@ -105,6 +106,17 @@ fn hz(f: f32) -> String {
     if f >= 1000.0 { format!("{}k", f / 1000.0) } else { format!("{f}") }
 }
 
+fn tuned(mut engine: Engine, saved: &Saved) -> Engine {
+    for (i, g) in saved.gains.iter().enumerate() {
+        engine.shared.set_gain(i, *g);
+    }
+    engine.shared.set_preamp(saved.preamp);
+    engine.shared.set_width(saved.width);
+    engine.shared.set_limiter(saved.limiter);
+    engine.set_volume(saved.volume);
+    engine
+}
+
 impl Zengo {
     pub fn new(cc: &eframe::CreationContext<'_>, args: Vec<PathBuf>) -> Self {
         let saved = cc.storage.and_then(|s| eframe::get_value(s, eframe::APP_KEY)).unwrap_or_default();
@@ -114,16 +126,7 @@ impl Zengo {
     fn build(ctx: &egui::Context, mut saved: Saved, engine: Result<Engine, String>, args: Vec<PathBuf>) -> Self {
         install(ctx);
         let (engine, error) = match engine {
-            Ok(mut e) => {
-                for (i, g) in saved.gains.iter().enumerate() {
-                    e.shared.set_gain(i, *g);
-                }
-                e.shared.set_preamp(saved.preamp);
-                e.shared.set_width(saved.width);
-                e.shared.set_limiter(saved.limiter);
-                e.set_volume(saved.volume);
-                (Some(e), None)
-            }
+            Ok(e) => (Some(tuned(e, &saved)), None),
             Err(e) => (None, Some(e)),
         };
         let (tx, rx) = channel();
@@ -148,6 +151,7 @@ impl Zengo {
             generation: 0,
             reading: 0,
             controls_height: 96.0,
+            resume: 0.0,
             tx,
             rx,
         };
@@ -217,6 +221,7 @@ impl Zengo {
         let Some(track) = self.tracks.get(index) else { return };
         self.current = Some(index);
         self.seeking = None;
+        self.resume = 0.0;
         self.error = None;
         self.duration = track.seconds.unwrap_or(0.0);
         self.cover = library::cover(&track.path)
@@ -226,6 +231,12 @@ impl Zengo {
                 let pixels = egui::ColorImage::from_rgba_unmultiplied([384, 384], img.as_raw());
                 ctx.load_texture("cover", pixels, egui::TextureOptions::LINEAR)
             });
+        if self.engine.is_none() {
+            match Engine::new() {
+                Ok(e) => self.engine = Some(tuned(e, &self.saved)),
+                Err(e) => self.error = Some(e),
+            }
+        }
         if let Some(engine) = &mut self.engine {
             match engine.load(&track.path, play) {
                 Ok(d) => {
@@ -287,8 +298,28 @@ impl Zengo {
             Some(e) if e.loaded() => e.toggle(),
             _ => {
                 if let Some(i) = self.current.or((!self.tracks.is_empty()).then_some(0)) {
+                    let resume = self.resume;
                     self.open(ctx, i, true);
+                    if resume > 0.0 && self.engine.is_some() {
+                        self.seek(resume);
+                    } else {
+                        self.resume = resume;
+                    }
                 }
+            }
+        }
+    }
+
+    fn reconnect(&mut self, ctx: &egui::Context) {
+        let Some(old) = self.engine.take_if(|e| e.lost()) else { return };
+        let (pos, playing) = (old.position(), old.playing());
+        drop(old);
+        if let Some(i) = self.current {
+            self.open(ctx, i, playing);
+            if self.engine.is_some() {
+                self.seek(pos);
+            } else {
+                self.resume = pos;
             }
         }
     }
@@ -747,6 +778,7 @@ impl Zengo {
 impl eframe::App for Zengo {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.receive(ctx);
+        self.reconnect(ctx);
         if self.engine.as_ref().is_some_and(|e| e.finished()) {
             self.step(ctx, true, true);
         }
