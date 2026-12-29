@@ -69,7 +69,7 @@ fn artist_key(t: &Track) -> String {
     t.group().to_lowercase()
 }
 
-fn album_key(t: &Track) -> String {
+pub fn album_key(t: &Track) -> String {
     format!("{}\n{}", artist_key(t), t.album.to_lowercase())
 }
 

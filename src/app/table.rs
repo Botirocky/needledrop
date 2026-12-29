@@ -349,6 +349,7 @@ impl Needledrop {
             let queued = self.queue.contains(&id);
             for (text, act) in [
                 ("Play", Act::Play(id)),
+                ("Play next", Act::Next),
                 (if queued { "Remove from queue" } else { "Add to queue" }, Act::Queue(!queued)),
                 ("Move to new playlist", Act::Split),
                 ("Find tracks that mix well", Act::Blend(entry.track.clone())),
@@ -368,6 +369,11 @@ impl Needledrop {
         let picked = self.lists[self.active].picked();
         match act {
             Act::Play(id) => self.play_entry(ctx, id),
+            Act::Next => {
+                self.queue.retain(|q| !picked.contains(q));
+                self.queue.splice(0..0, picked);
+                self.replan();
+            }
             Act::Queue(add) => {
                 self.queue.retain(|q| !picked.contains(q));
                 if add {
@@ -491,6 +497,7 @@ impl Needledrop {
 
 enum Act {
     Play(u64),
+    Next,
     Queue(bool),
     Split,
     Reveal(PathBuf),

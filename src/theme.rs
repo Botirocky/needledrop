@@ -16,6 +16,15 @@ pub const INK: Color32 = Color32::from_rgb(40, 35, 30);
 pub const RED: Color32 = Color32::from_rgb(178, 58, 40);
 pub const ERROR: Color32 = Color32::from_rgb(226, 130, 108);
 
+pub const SWATCHES: [(Color32, &str); 6] = [
+    (AMBER, "Amber"),
+    (Color32::from_rgb(232, 128, 104), "Coral"),
+    (Color32::from_rgb(222, 140, 176), "Rose"),
+    (Color32::from_rgb(150, 190, 120), "Sage"),
+    (Color32::from_rgb(112, 176, 220), "Sky"),
+    (Color32::from_rgb(172, 156, 226), "Lavender"),
+];
+
 static ACCENT: AtomicU32 = AtomicU32::new(0);
 
 pub fn accent() -> Color32 {

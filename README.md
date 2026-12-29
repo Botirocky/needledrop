@@ -28,23 +28,35 @@ curl -fsSL https://github.com/Botirocky/needledrop/releases/latest/download/inst
 
 - Folders are scanned into an artist, album and track tree with covers and search
 - Several playlists in tabs: sort, filter, drag to reorder, undo, import and export M3U
-- Star ratings, play counts, and smart playlists: top rated, most played, recently played, recently added, never played
+- Star ratings, play counts, and smart playlists: top rated, most played, recently played, recently added, never played, or your own rules for genre, year, tempo and rating
 - Tempo and key columns, and a list of tracks that mix well with the one you picked
 - Group the collection by artist, genre, year or folder
 - Tag editor for one track or many, and duplicate removal
-- Shuffle without repeats, repeat, play queue, and the last session restored on start
+- Missing covers can be looked up online with one click
+- Listening statistics: the last two weeks, top artists and top tracks
+- Shuffle without repeats, repeat, a queue you can see and reorder, and the last session restored on start
 
 **Playback**
 
 - Gapless, or a crossfade of 2 to 20 seconds
 - ReplayGain, and a limiter that keeps boosted bands from distorting
 - Waveform seek bar, cover art, and lyrics that follow the song when timed lyrics are available. Missing lyrics can be looked up on [LRCLIB](https://lrclib.net) with one click
-- Full-screen view with cover, lyrics and analyzer
+- Speed from 0.5 to 2 times with the pitch kept, and repeating a part you mark
+- Tracks over 20 minutes carry on where you left them
+- Full-screen view with cover, lyrics and analyzer, and a mini player
 - Sleep timer that fades out, or stop after the current track
 - Choice of output device
 - Media keys and desktop player controls on Linux (MPRIS)
 
 ![Full-screen view with cover, lyrics and analyzer](docs/fullscreen.png)
+
+**Radio**
+
+![Radio tab with a station playing](docs/radio.png)
+
+- Search thousands of stations by name, genre or country, or play any MP3, AAC, OGG or FLAC stream address
+- Keep the ones you like. The song name shows up when the station sends it
+- Record what you hear
 
 **Equalizer and analyzer**
 
@@ -59,21 +71,29 @@ curl -fsSL https://github.com/Botirocky/needledrop/releases/latest/download/inst
 - Platters you can scratch, nudge, reverse, brake and spin back, with slip mode
 - Sync that locks tempo and beats, with scrolling waveforms on a beat grid
 - Key detection, key lock and key shift by semitones
-- Eight pads per deck for hot cues, loops from ¼ to 32 beats, loop rolls, beat jumps, and loops you set and resize by hand. Hot cues are remembered for each track
+- Eight pads per deck for hot cues, loops from ¼ to 32 beats, loop rolls, beat jumps, and loops you set and resize by hand. Hot cues are remembered for each track, and Auto sets them where the music changes
 - Channel strips with three-band EQ and kill buttons, filter, echo, reverb, pan and fader
 - Beat-synced flanger, phaser, gate, crusher, tremolo, wah and robot voice
 - Vocal cut for stereo recordings
-- Eight-pad sampler with built-in sounds or your own files, and talkover
+- Eight-pad sampler with built-in sounds, your own files, or beats grabbed from a deck, and talkover
 - Headphone cueing on a second sound card, or through a DJ splitter cable
-- MIDI controllers: press Learn in Settings, then move the knob you want to use
-- Mixes that line up tempo and beats by themselves, and automatic gain
-- Crossfader with smooth and sharp curves, automatic mixing, VU meters, compressor, stereo width, and recording to WAV
+- MIDI controllers: press Learn in Settings, then move the knob you want to use. Knobs take over softly, so nothing jumps
+- Mixes that line up tempo and beats by themselves, in five styles: fade, bass swap, filter, echo out and cut
+- Automatic gain
+- Crossfader with smooth and sharp curves, automatic mixing, VU meters, compressor, stereo width
+- Recording to FLAC or WAV, with a cue sheet of the tracks you played
 
 Tracks longer than 25 minutes play in the mixer, but cannot be scratched or reversed.
 
 Formats: MP3, FLAC, OGG Vorbis, WAV, M4A/AAC, AIFF.
 
-Needledrop goes online only when you click Find lyrics online. It then sends the title, artist, album and length of that track to lrclib.net.
+Radio does not support HLS (`.m3u8`) streams.
+
+Needledrop goes online only when you ask it to:
+
+- Find lyrics online sends the title, artist, album and length of that track to lrclib.net
+- Find cover online sends the artist, album and title to the iTunes catalogue
+- Station search sends your search words to radio-browser.info, and playing a station connects to that station
 
 ## Keyboard
 
@@ -85,6 +105,9 @@ Needledrop goes online only when you click Find lyrics online. It then sends the
 | Ctrl+↑ ↓ | Volume |
 | E | Equalizer |
 | F11 | Full-screen view |
+| Ctrl+M | Mini player |
+| , . | Slower, faster |
+| A | Repeat a part: start, end, off |
 | B | Original sound on, off |
 | Ctrl+F | Search the playlist |
 | Enter, Delete | Play, remove the selected tracks |

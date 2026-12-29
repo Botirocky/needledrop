@@ -8,6 +8,7 @@ use crate::library::{self, Lyrics, Track};
 use crate::media::{self, Media, Remote};
 use crate::midi::{Action, Midi};
 use crate::playlist::{Column, Entry, Playlist};
+use crate::radio::{Live, Station};
 use crate::spectrum::Spectrum;
 use crate::theme::*;
 use crate::widgets::*;
@@ -23,6 +24,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Instant;
 
+mod air;
 mod collection;
 mod dj;
 mod equalizer;
@@ -31,12 +33,15 @@ mod mixer;
 mod player;
 mod rig;
 mod table;
+mod tools;
 
+use air::{OnAir, Radio};
 use collection::{By, Shelf};
 use dj::{Marks, Pads, PERIODS};
 use extras::Editor;
 use mixer::eq_db;
 use rig::Rig;
+use tools::{shades, Blend, Rule, Tape};
 
 const PRELOAD: f32 = 8.0;
 
@@ -56,6 +61,8 @@ pub enum View {
 #[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Tab {
     Collection,
+    Radio,
+    Queue,
     Playing,
 }
 
@@ -108,6 +115,13 @@ struct Saved {
     phones: Option<String>,
     cue_mix: f32,
     midi: Vec<(u8, u8, Action)>,
+    pickup: bool,
+    stations: Vec<Station>,
+    blend: Blend,
+    rules: Vec<Rule>,
+    days: Vec<(u32, f32)>,
+    accent: usize,
+    carry_on: bool,
 }
 
 impl Default for Saved {
@@ -152,6 +166,13 @@ impl Default for Saved {
             phones: None,
             cue_mix: 0.0,
             midi: Vec::new(),
+            pickup: true,
+            stations: Vec::new(),
+            blend: Blend::Fade,
+            rules: Vec::new(),
+            days: Vec::new(),
+            accent: 0,
+            carry_on: true,
         }
     }
 }
@@ -181,6 +202,9 @@ enum Msg {
     Notice(String),
     Measured(PathBuf, Note),
     Lyrics(PathBuf, Result<Lyrics, String>),
+    OnAir(u64, Result<Live, String>),
+    Stations(Result<Vec<Station>, String>),
+    Covered(String, PathBuf, Result<(), String>),
     Tagged(Vec<Arc<Track>>, Option<String>),
     Sample(usize, Arc<crate::deck::Reel>),
     SampleFile(usize, PathBuf),
@@ -193,6 +217,7 @@ struct Deck {
     duration: f32,
     cover: Option<Cover>,
     lyrics: Lyrics,
+    on_air: Option<OnAir>,
     cues: [Option<f32>; 8],
     home: f32,
     preview: bool,
@@ -250,6 +275,7 @@ impl Default for Deck {
             duration: 0.0,
             cover: None,
             lyrics: Lyrics::default(),
+            on_air: None,
             cues: [None; 8],
             home: 0.0,
             preview: false,
@@ -305,6 +331,7 @@ struct Mix {
     to: usize,
     t: f32,
     matched: bool,
+    style: Blend,
 }
 
 struct Preload {
@@ -370,6 +397,14 @@ pub struct Needledrop {
     hush: f32,
     measuring: usize,
     fetching: Option<PathBuf>,
+    fetching_cover: bool,
+    radio: Radio,
+    pace: f32,
+    part: (Option<f32>, Option<f32>),
+    tape: Option<Tape>,
+    rule: Option<Rule>,
+    stats_open: bool,
+    mini: Option<egui::Vec2>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
 }
@@ -529,6 +564,14 @@ impl Needledrop {
             hush: 1.0,
             measuring: 0,
             fetching: None,
+            fetching_cover: false,
+            radio: Radio::default(),
+            pace: 1.0,
+            part: (None, None),
+            tape: None,
+            rule: None,
+            stats_open: false,
+            mini: None,
             tx,
             rx,
         };
@@ -661,8 +704,14 @@ impl Needledrop {
             && let Some(result) = e.stop_recording()
         {
             match result {
-                Ok(path) => self.notice = Some(format!("Recording saved to {}", path.display())),
-                Err(e) => self.error = Some(e),
+                Ok(path) => {
+                    let list = if self.stop_tape() { ", with a cue sheet next to it" } else { "" };
+                    self.notice = Some(format!("Recording saved to {}{list}", path.display()));
+                }
+                Err(e) => {
+                    self.tape = None;
+                    self.error = Some(e);
+                }
             }
             return;
         }
@@ -670,10 +719,13 @@ impl Needledrop {
         std::thread::spawn(move || {
             let path = rfd::FileDialog::new()
                 .set_title("Record the mix to")
-                .set_file_name("mix.wav")
-                .add_filter("WAV", &["wav"])
+                .set_file_name("mix.flac")
+                .add_filter("FLAC or WAV", &["flac", "wav"])
                 .save_file();
-            if let Some(path) = path {
+            if let Some(mut path) = path {
+                if path.extension().is_none() {
+                    path.set_extension("flac");
+                }
                 let _ = tx.send(Msg::Record(path));
                 ctx.request_repaint();
             }
@@ -682,6 +734,7 @@ impl Needledrop {
 
     fn receive(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
             match msg {
                 Msg::Add(paths) => self.add(ctx, paths),
                 Msg::Notice(text) => self.notice = Some(text),
@@ -714,6 +767,9 @@ impl Needledrop {
                         Err(e) => self.error = Some(e),
                     }
                 }
+                Msg::OnAir(ticket, live) => self.answered(ticket, live),
+                Msg::Stations(found) => self.stations_found(found),
+                Msg::Covered(key, path, done) => self.covered(ctx, key, path, done),
                 Msg::Tagged(tracks, failed) => self.tagged(tracks, failed),
                 Msg::Sample(slot, reel) => self.rig.reels[slot] = Some(reel),
                 Msg::SampleFile(slot, path) => self.set_sample(ctx, slot, Some(path)),
@@ -748,10 +804,11 @@ impl Needledrop {
                 }
                 Msg::Record(path) => {
                     self.notice = None;
-                    if let Some(e) = &mut self.engine
-                        && let Err(e) = e.record(path)
-                    {
-                        self.error = Some(e);
+                    if let Some(e) = &mut self.engine {
+                        match e.record(path.clone()) {
+                            Ok(()) => self.start_tape(path),
+                            Err(e) => self.error = Some(e),
+                        }
                     }
                 }
                 Msg::Tracks { list, tracks, play } => {
@@ -827,8 +884,18 @@ impl Needledrop {
         if d == self.live {
             self.preload = None;
         }
+        self.bookmark(d);
         self.settle(ctx, d, track.clone());
         self.decks[d].cued = !play;
+        if track.live() {
+            if play {
+                self.dial(ctx, d);
+            } else {
+                self.halt(d);
+            }
+            self.sync_params();
+            return true;
+        }
         let mut good = true;
         if let Some(engine) = &mut self.engine {
             match engine.load(d, &track.path, track.gain.unwrap_or(0.0), play) {
@@ -845,11 +912,15 @@ impl Needledrop {
             }
         }
         self.sync_params();
+        if good && play {
+            self.carry_on(d);
+        }
         good
     }
 
     fn settle(&mut self, ctx: &egui::Context, d: usize, track: Arc<Track>) {
-        if !self.analyses.contains_key(&track.path) {
+        let live = track.live();
+        if !live && !self.analyses.contains_key(&track.path) {
             self.analyses.insert(track.path.clone(), None);
             let (tx, ctx, path) = (self.tx.clone(), ctx.clone(), track.path.clone());
             std::thread::spawn(move || {
@@ -858,18 +929,21 @@ impl Needledrop {
                 ctx.request_repaint();
             });
         }
-        let (tx, ctx, path) = (self.tx.clone(), ctx.clone(), track.path.clone());
-        std::thread::spawn(move || {
-            let (art, lyrics) = details(&path);
-            let _ = tx.send(Msg::Details(path, art, lyrics));
-            ctx.request_repaint();
-        });
+        if !live {
+            self.look_inside(ctx, track.path.clone());
+        }
+        if d == self.live {
+            self.part = (None, None);
+        }
         let deck = &mut self.decks[d];
         let same = deck.track.as_ref().is_some_and(|t| !t.album.is_empty() && t.album == track.album && t.group() == track.group());
         if !same {
             deck.cover = None;
         }
         deck.lyrics = Lyrics::default();
+        if deck.track.as_ref().is_none_or(|t| t.path != track.path) {
+            deck.on_air = None;
+        }
         deck.duration = track.seconds.unwrap_or(0.0);
         let marks = self.saved.marks.iter().find(|m| m.0 == track.path).map(|m| m.1.clone()).unwrap_or_default();
         deck.cues = marks.cues;
@@ -894,6 +968,15 @@ impl Needledrop {
             self.decks[d].trim = 0.0;
             self.level_out(d);
         }
+    }
+
+    fn look_inside(&self, ctx: &egui::Context, path: PathBuf) {
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let (art, lyrics) = details(&path);
+            let _ = tx.send(Msg::Details(path, art, lyrics));
+            ctx.request_repaint();
+        });
     }
 
     fn cover(&self, d: usize) -> Option<&Cover> {
@@ -968,7 +1051,7 @@ impl Needledrop {
 
     fn previous(&mut self, ctx: &egui::Context) {
         self.finish_mix();
-        if self.position(self.live) > 3.0 {
+        if self.position(self.live) > 3.0 && !self.live(self.live) {
             return self.seek(self.live, 0.0);
         }
         while let Some(id) = self.history.pop() {
@@ -993,7 +1076,7 @@ impl Needledrop {
 
     fn seek(&mut self, d: usize, secs: f32) {
         if let Some(e) = &self.engine
-            && self.decks[d].track.is_some()
+            && self.decks[d].track.as_ref().is_some_and(|t| !t.live())
         {
             let secs = secs.clamp(0.0, (self.decks[d].duration - 0.2).max(0.0));
             e.seek(d, secs);
@@ -1011,6 +1094,18 @@ impl Needledrop {
             self.load(ctx, d, track, true);
             self.decks[d].resume = resume;
             self.seek(d, resume);
+            return;
+        }
+        if let Some(track) = self.decks[d].track.clone().filter(|t| t.live()) {
+            let calling = self.decks[d].on_air.as_ref().is_some_and(|o| o.connecting);
+            if self.playing(d) || calling {
+                self.halt(d);
+            } else {
+                self.load(ctx, d, track, true);
+                if !self.playing(1 - d) {
+                    self.live = d;
+                }
+            }
             return;
         }
         if std::mem::take(&mut self.decks[d].preview) {
@@ -1062,7 +1157,11 @@ impl Needledrop {
             }
         }
         self.cross = self.live as f32;
-        self.mix = Some(Mix { to, t: 0.0, matched: false });
+        let style = match self.saved.blend {
+            Blend::Random => [Blend::Fade, Blend::Bass, Blend::Filter, Blend::Echo, Blend::Cut][self.random(5)],
+            style => style,
+        };
+        self.mix = Some(Mix { to, t: 0.0, matched: false, style });
     }
 
     fn gains(&self) -> [f32; 2] {
@@ -1073,9 +1172,7 @@ impl Needledrop {
         if self.saved.view == View::Player
             && let Some(mix) = self.mix.take()
         {
-            if let Some(e) = &self.engine {
-                e.play(1 - mix.to, false);
-            }
+            self.halt(1 - mix.to);
             self.live = mix.to;
             self.cross = mix.to as f32;
         }
@@ -1084,9 +1181,7 @@ impl Needledrop {
     pub fn show_view(&mut self, view: View) {
         if view == View::Player {
             self.finish_mix_now();
-            if let Some(e) = &self.engine {
-                e.play(1 - self.live, false);
-            }
+            self.halt(1 - self.live);
             for deck in &mut self.decks {
                 deck.speed = 1.0;
                 deck.looping = false;
@@ -1219,18 +1314,22 @@ impl Needledrop {
             self.preload = None;
             if let Some((list, at)) = self.find(id) {
                 self.history.extend(self.decks[live].entry.filter(|e| *e != id));
+                if let Some(old) = self.decks[live].track.as_ref().filter(|_| self.decks[live].duration > tools::LONG) {
+                    self.ledger.edit(&old.path, |n| n.at = 0.0);
+                }
                 let track = self.lists[list].entries[at].track.clone();
                 self.arrive(live, id);
                 self.settle(ctx, live, track);
             }
         }
         let deck = &self.decks[live];
-        let left = (deck.duration - self.position(live)) / deck.speed;
+        let left = (deck.duration - self.position(live)) / self.pace(live);
         if self.playing(live)
             && self.preload.as_ref().is_none_or(|p| p.cancelled)
             && self.mix.is_none()
             && !self.saved.automix
             && !self.stop_after
+            && self.part.1.is_none()
             && !deck.looping
             && !self.playing(1 - live)
             && deck.duration > 0.0
@@ -1262,6 +1361,13 @@ impl Needledrop {
         let plain = Deck::default();
         let mixing = self.saved.view == View::Mixer;
         let cross = if mixing || self.mix.is_some() { self.gains() } else { [1.0; 2] };
+        let mut shade = [None; 2];
+        if let Some(mix) = &self.mix {
+            let [out, new] = shades(mix.style, mix.t.min(1.0));
+            shade[1 - mix.to] = Some(out);
+            shade[mix.to] = Some(new);
+        }
+        let player = self.saved.view == View::Player;
         for d in 0..2 {
             let own = &self.decks[d];
             let deck = if mixing { own } else { &plain };
@@ -1274,26 +1380,28 @@ impl Needledrop {
             };
             let on = |v: bool| if v { 1.0 } else { 0.0 };
             e.decks[d].hold(deck.hold);
+            let shade = shade[d].unwrap_or(tools::Shade { cross: cross[d], dry: 1.0, filter: 0.0, echo: 0.0, bass: true });
+            let filter = if shade.filter == 0.0 { deck.filter } else { shade.filter };
             let mute = if deck.mute { 0.0 } else { 1.0 };
             for (param, value) in [
-                (Param::Trim, 10f32.powf(deck.trim / 20.0)),
+                (Param::Trim, 10f32.powf(deck.trim / 20.0) * shade.dry),
                 (Param::High, eq(deck.high, deck.kills[0])),
                 (Param::Mid, eq(deck.mid, deck.kills[1])),
-                (Param::Low, eq(deck.low, deck.kills[2])),
-                (Param::Filter, deck.filter),
-                (Param::Echo, deck.echo),
+                (Param::Low, eq(deck.low, deck.kills[2] || !shade.bass)),
+                (Param::Filter, filter),
+                (Param::Echo, deck.echo.max(shade.echo)),
                 (Param::Reverb, deck.reverb),
                 (Param::Pan, deck.pan),
                 (Param::Fader, deck.fader * deck.fader * mute),
-                (Param::Cross, cross[d]),
-                (Param::Speed, own.speed),
+                (Param::Cross, shade.cross),
+                (Param::Speed, self.pace(d)),
                 (Param::EchoTime, beat * 0.75 / own.speed),
                 (Param::LoopStart, loop_start),
                 (Param::Loop, beat * loop_beats),
                 (Param::Reverse, on(deck.reverse)),
                 (Param::Slip, on(deck.slip || deck.roll.is_some())),
                 (Param::Bend, deck.bend),
-                (Param::KeyLock, on(deck.lock)),
+                (Param::KeyLock, on(deck.lock || player)),
                 (Param::Pitch, 2f32.powf(deck.pitch as f32 / 12.0)),
                 (Param::FxKind, deck.fx as f32),
                 (Param::FxAmount, if deck.fx == 0 { 0.0 } else { deck.fx_amount }),
@@ -1309,7 +1417,11 @@ impl Needledrop {
     }
 
     fn advance(&mut self, ctx: &egui::Context, dt: f32) {
+        self.listen_in();
         self.follow(ctx);
+        self.repeat_part();
+        self.note_tape();
+        self.log_listening(dt);
         for d in 0..2 {
             self.wind(ctx, d);
             self.count_play(d);
@@ -1334,9 +1446,7 @@ impl Needledrop {
             let (to, t, matched) = (mix.to, mix.t.min(1.0), mix.matched);
             self.cross = if to == 1 { t } else { 1.0 - t };
             if t >= 1.0 {
-                if let Some(e) = &self.engine {
-                    e.play(live, false);
-                }
+                self.halt(live);
                 self.live = to;
                 self.mix = None;
                 self.preload = None;
@@ -1369,7 +1479,8 @@ impl Needledrop {
             && !self.playing(1 - live)
             && !self.decks[live].looping
             && self.decks[live].duration > self.saved.mix_secs * 2.0
-            && (self.decks[live].duration - self.position(live)) / self.decks[live].speed < self.saved.mix_secs
+            && (self.decks[live].duration - self.position(live)) / self.pace(live) < self.saved.mix_secs
+            && self.part.1.is_none()
         {
             self.start_mix(ctx, true);
         }
@@ -1447,6 +1558,9 @@ impl Needledrop {
         }
         let hit = |k: Key| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
         let live = self.live;
+        if combo(Modifiers::COMMAND, Key::M) {
+            self.set_mini(ctx, self.mini.is_none());
+        }
         if hit(Key::F11) {
             self.set_stage(ctx, !self.stage);
         }
@@ -1472,6 +1586,14 @@ impl Needledrop {
             self.seek(live, self.position(live) - 5.0);
         }
         if player {
+            for (key, by) in [(Key::Comma, -0.05), (Key::Period, 0.05)] {
+                if hit(key) {
+                    self.change_pace(by);
+                }
+            }
+            if hit(Key::A) {
+                self.mark_part();
+            }
             return;
         }
         if hit(Key::M) {
@@ -1535,7 +1657,7 @@ impl eframe::App for Needledrop {
         self.advance(ctx, self.dt);
         self.sync_params();
         let tint = self.decks[self.live].cover.as_ref().and_then(|c| c.tint).filter(|_| self.saved.tinted);
-        set_accent(tint.unwrap_or(AMBER));
+        set_accent(tint.unwrap_or(SWATCHES[self.saved.accent.min(SWATCHES.len() - 1)].0));
         let mut busy = self.mix.is_some();
         if let Some(e) = &self.engine {
             let dt = self.dt.min(0.1);
@@ -1554,6 +1676,7 @@ impl eframe::App for Needledrop {
                 }
             }
             busy |= self.any_sample();
+            busy |= self.decks.iter().any(|d| d.on_air.as_ref().is_some_and(|o| o.connecting));
             busy |= e.recording() || self.decks.iter().any(|d| d.hold.is_some());
         }
         let (live, at) = (self.live, self.position(self.live));
@@ -1578,6 +1701,11 @@ impl eframe::App for Needledrop {
             self.stage(ui);
             return;
         }
+        let size = ctx.content_rect().size();
+        if self.mini.is_some() || size.x < 600.0 || size.y < 400.0 {
+            self.compact(ui);
+            return;
+        }
         if self.saved.view == View::Mixer {
             self.fill_samples(&ctx);
         }
@@ -1599,6 +1727,8 @@ impl eframe::App for Needledrop {
         }
         self.settings_window(&ctx);
         self.tag_window(&ctx);
+        self.rule_window(&ctx);
+        self.stats_window(&ctx);
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
             let rect = ctx.content_rect();
             let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::unique("drop")));
@@ -1614,6 +1744,7 @@ impl eframe::App for Needledrop {
             self.saved.active = self.active;
             self.saved.at = self.decks[self.live].entry.and_then(|id| self.find(id));
             self.saved.resume = self.position(self.live);
+            (0..2).for_each(|d| self.bookmark(d));
         }
         eframe::set_value(storage, eframe::APP_KEY, &self.saved);
         self.ledger.save();
@@ -1626,6 +1757,7 @@ mod tests {
     use crate::audio::Console;
     use eframe::egui::{Event, PointerButton, RawInput};
     use rodio::SampleRate;
+    use std::time::Duration;
 
     const SIZE: egui::Vec2 = vec2(1400.0, 900.0);
 
@@ -1732,20 +1864,212 @@ mod tests {
             app.shelf.fill(ghosts(40));
             app.saved.columns = [true; 4];
             app.edit_tags(ghosts(2));
-            for (page, tab) in [Tab::Collection, Tab::Playing, Tab::Collection].into_iter().enumerate() {
+            app.stats_open = true;
+            app.saved.stations = vec![Station { name: "One".into(), url: "http://localhost/".into(), about: "Jazz".into() }];
+            app.queue = app.lists[0].entries.iter().take(3).map(|e| e.id).collect();
+            for (page, tab) in [Tab::Collection, Tab::Radio, Tab::Queue, Tab::Playing].into_iter().enumerate() {
                 app.saved.tab = tab;
                 app.settings_page = page;
-                app.saved.desk = [Desk::Waves, Desk::Equalizer, Desk::Sampler][page];
+                app.rule = Some(Rule::default());
+                app.saved.desk = [Desk::Waves, Desk::Equalizer, Desk::Sampler, Desk::Waves][page];
                 app.stage = page == 1 && view == View::Player;
                 app.equalizer_open = true;
                 app.settings_open = true;
-                for size in [vec2(640.0, 480.0), vec2(951.0, 1028.0), vec2(1360.0, 880.0), vec2(2560.0, 1440.0)] {
+                for size in [vec2(320.0, 96.0), vec2(440.0, 132.0), vec2(640.0, 480.0), vec2(951.0, 1028.0), vec2(1360.0, 880.0), vec2(2560.0, 1440.0)] {
                     for _ in 0..3 {
                         frame(&ctx, &mut app, size, vec![]);
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn ctrl_m_opens_the_mini_player_and_a_plain_m_mixes() {
+        let dir = folder("keys");
+        let (ctx, mut app, mut console) = setup(View::Mixer);
+        let tracks = silence(&mut app, &mut console, &dir, &["one.wav", "two.wav"]);
+        app.insert(0, None, tracks);
+        app.open(&ctx, 0, app.lists[0].entries[0].id, true);
+        run(&ctx, &mut app, &mut console, 0.2);
+        let mut tap = |app: &mut Needledrop, modifiers: Modifiers| {
+            let key = |pressed| Event::Key { key: Key::M, physical_key: None, pressed, repeat: false, modifiers };
+            frame(&ctx, app, SIZE, vec![Event::ModifiersChanged(modifiers), key(true), key(false)]);
+        };
+        tap(&mut app, Modifiers::COMMAND | Modifiers::CTRL);
+        assert!(app.mini.is_some() && app.mix.is_none());
+        tap(&mut app, Modifiers::COMMAND | Modifiers::CTRL);
+        assert!(app.mini.is_none() && app.mix.is_none());
+        tap(&mut app, Modifiers::NONE);
+        assert!(app.mini.is_none() && app.mix.is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn every_mix_style_starts_and_ends_clean() {
+        for (style, name, _) in tools::BLENDS {
+            let [out, new] = shades(style, 0.0);
+            assert!(out.cross > 0.99 && out.dry == 1.0 && out.filter == 0.0 && out.echo == 0.0 && out.bass, "{name}");
+            assert!(new.cross < 0.01, "{name}");
+            let [out, new] = shades(style, 1.0);
+            assert!(new.cross > 0.99 && new.dry == 1.0 && new.filter == 0.0 && new.echo == 0.0 && new.bass, "{name}");
+            assert!(out.cross < 0.01, "{name}");
+            for i in 0..=100 {
+                let [out, new] = shades(style, i as f32 / 100.0);
+                assert!(out.cross.max(new.cross) > 0.6 && (style != Blend::Bass || out.bass != new.bass), "{name} {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn smart_rules_pick_the_right_tracks() {
+        let (_, mut app, _console) = setup(View::Player);
+        let track = |i: u16, genre: &str| {
+            Arc::new(Track { path: format!("/rule/{i}").into(), title: format!("T{i}"), genre: genre.into(), year: Some(1990 + i), ..Default::default() })
+        };
+        app.shelf.fill(vec![track(0, "Deep House"), track(1, "Techno"), track(2, "Jazz"), track(3, "House")]);
+        for (i, stars) in [(0, 2), (1, 5), (3, 4)] {
+            app.ledger.edit(Path::new(&format!("/rule/{i}")), |n| (n.stars, n.bpm, n.plays) = (stars, Some(120.0 + i as f32), i));
+        }
+        let mut titles = |rule: Rule| {
+            app.build_list(&rule);
+            app.lists[app.active].entries.iter().map(|e| e.track.title.clone()).collect::<Vec<_>>()
+        };
+        let rule = || Rule { order: tools::Order::Rating, ..Default::default() };
+        assert_eq!(titles(Rule { genre: "house, techno".into(), ..rule() }), ["T1", "T3", "T0"]);
+        assert_eq!(titles(Rule { stars: 4, years: ["".into(), "1992".into()], ..rule() }), ["T1"]);
+        assert_eq!(titles(Rule { tempo: ["121".into(), "".into()], most: "1".into(), ..rule() }), ["T1"]);
+        assert_eq!(titles(Rule { heard: tools::Heard::Never, stars: 1, ..rule() }), ["T0"]);
+    }
+
+    #[test]
+    fn cue_sheets_and_song_names_are_well_formed() {
+        let sheet = tools::cue_sheet("my \"mix\".flac", &[(0.0, "One".into(), "A".into()), (3725.5, "Two".into(), "".into())]);
+        assert!(sheet.starts_with("FILE \"my 'mix'.flac\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"One\"\n    PERFORMER \"A\"\n    INDEX 01 00:00:00\n"));
+        assert!(sheet.ends_with("TITLE \"Two\"\n    INDEX 01 62:05:37\n"), "{sheet}");
+        assert_eq!(air::credits("A - B - C", "S"), ("B - C".into(), "A".into()));
+        assert_eq!(air::credits("News", "S"), ("News".into(), "".into()));
+        assert_eq!(air::credits("", "S"), ("S".into(), "".into()));
+    }
+
+    #[test]
+    fn a_recording_comes_with_a_cue_sheet() {
+        let dir = folder("tape");
+        let (ctx, mut app, mut console) = setup(View::Player);
+        let tracks = silence(&mut app, &mut console, &dir, &["one.wav", "two.wav"]);
+        app.insert(0, None, tracks);
+        app.open(&ctx, 0, app.lists[0].entries[0].id, true);
+        app.tx.send(Msg::Record(dir.join("mix.flac"))).unwrap();
+        app.receive(&ctx);
+        run(&ctx, &mut app, &mut console, 1.0);
+        app.next(&ctx, false);
+        run(&ctx, &mut app, &mut console, 1.0);
+        app.toggle_recording(&ctx);
+        assert!(app.error.is_none() && Track::read(dir.join("mix.flac")).seconds.is_some_and(|s| (s - 2.0).abs() < 0.2));
+        let sheet = std::fs::read_to_string(dir.join("mix.cue")).unwrap();
+        assert!(sheet.contains("TITLE \"one\"") && sheet.contains("TRACK 02 AUDIO\n    TITLE \"two\""), "{sheet}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_part_repeats_and_the_speed_changes() {
+        let dir = folder("part");
+        let (ctx, mut app, mut console) = setup(View::Player);
+        let tracks = silence(&mut app, &mut console, &dir, &["one.wav"]);
+        app.insert(0, None, tracks);
+        app.open(&ctx, 0, app.lists[0].entries[0].id, true);
+        run(&ctx, &mut app, &mut console, 1.0);
+        app.mark_part();
+        app.change_pace(0.5);
+        run(&ctx, &mut app, &mut console, 1.0);
+        assert!((app.position(0) - 2.5).abs() < 0.2, "{}", app.position(0));
+        app.mark_part();
+        run(&ctx, &mut app, &mut console, 6.0);
+        assert!(app.playing(0) && (0.9..2.8).contains(&app.position(0)), "{}", app.position(0));
+        app.mark_part();
+        run(&ctx, &mut app, &mut console, 2.0);
+        assert!(app.position(0) > 3.0, "{}", app.position(0));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn long_tracks_carry_on_where_they_stopped() {
+        let dir = folder("long");
+        let (ctx, mut app, mut console) = setup(View::Player);
+        let tracks = silence(&mut app, &mut console, &dir, &["one.wav", "two.wav"]);
+        app.load(&ctx, 0, tracks[0].clone(), true);
+        run(&ctx, &mut app, &mut console, 0.2);
+        app.seek(0, 5.0);
+        run(&ctx, &mut app, &mut console, 0.2);
+        app.bookmark(0);
+        assert_eq!(app.ledger.get(&tracks[0].path).at, 0.0);
+        app.ledger.edit(&tracks[0].path, |n| n.at = 6.0);
+        app.load(&ctx, 0, tracks[1].clone(), true);
+        app.load(&ctx, 0, tracks[0].clone(), true);
+        run(&ctx, &mut app, &mut console, 0.2);
+        assert!((app.position(0) - 6.2).abs() < 0.3, "{}", app.position(0));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_station_plays_shows_its_song_and_lets_the_playlist_go_on() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for link in server.incoming() {
+                std::thread::spawn(move || {
+                    let mut link = link.unwrap();
+                    let mut seen = Vec::new();
+                    while !seen.ends_with(b"\r\n\r\n") {
+                        let mut b = [0u8];
+                        link.read_exact(&mut b).unwrap();
+                        seen.push(b[0]);
+                    }
+                    let _ = write!(link, "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nicy-metaint: 16000\r\nConnection: close\r\n\r\n");
+                    let mut wav = b"RIFF\xff\xff\xff\x7fWAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\xdb\xff\xff\x7f".to_vec();
+                    wav.extend((0..200000).flat_map(|_| 8192i16.to_le_bytes()));
+                    let mut note = b"\x02StreamTitle='Band - Song';".to_vec();
+                    note.resize(33, 0);
+                    for part in wav.chunks(16000) {
+                        let _ = link.write_all(part);
+                        let _ = link.write_all(&note);
+                    }
+                    std::thread::sleep(Duration::from_secs(5));
+                });
+            }
+        });
+        let dir = folder("air");
+        let (ctx, mut app, mut console) = setup(View::Player);
+        let tracks = silence(&mut app, &mut console, &dir, &["one.wav", "two.wav"]);
+        app.insert(0, None, tracks);
+        let second = app.lists[0].entries[1].id;
+        app.open(&ctx, 0, app.lists[0].entries[0].id, true);
+        run(&ctx, &mut app, &mut console, 0.2);
+        app.tune_in(&ctx, &Station { name: "Test FM".into(), url, about: String::new() });
+        let mut wait = |app: &mut Needledrop, on: bool| {
+            for _ in 0..200 {
+                std::thread::sleep(Duration::from_millis(20));
+                app.receive(&ctx);
+                run(&ctx, app, &mut console, 0.05);
+                if app.playing(0) == on && (!on || app.position(0) > 0.5) {
+                    return;
+                }
+            }
+            panic!("still waiting for {on}: {:?}", app.error);
+        };
+        wait(&mut app, true);
+        let track = app.decks[0].track.clone().unwrap();
+        assert_eq!((track.title.as_str(), track.artist.as_str(), track.album.as_str()), ("Song", "Band", "Test FM"));
+        app.toggle(&ctx, 0);
+        wait(&mut app, false);
+        app.toggle(&ctx, 0);
+        wait(&mut app, true);
+        assert_eq!(app.decks[0].on_air.as_ref().unwrap().station.name, "Test FM");
+        app.next(&ctx, false);
+        assert_eq!(app.decks[0].entry, Some(second));
+        assert!(app.decks[0].on_air.is_none() || !app.live(0));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -2020,6 +2344,11 @@ mod tests {
         app.obey_midi(&ctx);
         assert_eq!(app.saved.midi, [(0xB0, 20, Action::Low(1))]);
         assert_eq!(app.decks[1].low, 0.0);
+        app.decks[1].low = 1.0;
+        app.midi.feed(&[0xB0, 20, 60]);
+        app.obey_midi(&ctx);
+        assert_eq!(app.decks[1].low, 1.0);
+        app.decks[1].low = -0.9;
         app.midi.feed(&[0xB0, 20, 0]);
         app.obey_midi(&ctx);
         assert_eq!(app.decks[1].low, -1.0);

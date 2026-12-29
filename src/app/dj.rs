@@ -74,6 +74,7 @@ impl Needledrop {
 
     pub fn wind(&mut self, ctx: &egui::Context, d: usize) {
         if self.saved.view == View::Mixer
+            && !self.live(d)
             && !self.decks[d].wound
             && let (Some(e), Some(track)) = (&self.engine, &self.decks[d].track)
         {
@@ -113,6 +114,18 @@ impl Needledrop {
                 self.remember(d);
             }
         }
+    }
+
+    pub fn find_cues(&mut self, d: usize) {
+        let Some(found) = self.analysis(d).zip(self.grid(d)).map(|(a, g)| crate::analysis::landmarks(a, g)) else {
+            self.error = Some("Finding cue points needs a tempo. Click the BPM readout in time with the music to tap one in".into());
+            return;
+        };
+        self.notice = Some(format!("{} cue points set where the music changes", found.len()));
+        for (slot, at) in self.decks[d].cues.iter_mut().zip(found) {
+            *slot = Some(at);
+        }
+        self.remember(d);
     }
 
     fn clear_cue(&mut self, d: usize, slot: usize) {
@@ -572,7 +585,10 @@ impl Needledrop {
     fn pad(&mut self, ui: &mut Ui, rect: Rect, d: usize, i: usize, rolling: &mut Option<f32>) {
         let deck = &self.decks[d];
         let loaded = deck.track.is_some();
+        let blank = loaded && !deck.track.as_ref().is_some_and(|t| t.live()) && deck.cues.iter().all(|c| c.is_none());
+        let auto = deck.pads == Pads::Cues && i == 7 && blank;
         let (label, on, set, hint) = match deck.pads {
+            Pads::Cues if auto => ("Auto".into(), false, false, "Set cue points where the music changes"),
             Pads::Cues => match deck.cues[i] {
                 Some(at) => (format!("{}  {}", i + 1, clock(at)), false, true, "Jump to this cue, right-click to clear"),
                 None => (format!("{}", i + 1), false, false, "Set a hot cue here"),
@@ -594,6 +610,11 @@ impl Needledrop {
             return;
         }
         match self.decks[d].pads {
+            Pads::Cues if auto => {
+                if r.clicked() {
+                    self.find_cues(d);
+                }
+            }
             Pads::Cues => {
                 if r.clicked() {
                     self.cue(d, i);

@@ -136,6 +136,42 @@ pub fn analyze(path: &Path) -> Option<Analysis> {
     Some(Analysis { wave, grid, key: tone(&thin, rate / 4.0), detail, hop, loud })
 }
 
+pub fn landmarks(a: &Analysis, grid: Grid) -> Vec<f32> {
+    let bar = grid.beat() * 4.0;
+    let end = a.detail.len() as f32 * a.hop;
+    let pick = |phase: usize| -> (f32, Vec<f32>) {
+        let first = grid.offset + phase as f32 * grid.beat();
+        let bars: Vec<[f32; 3]> = (0..((end - first) / bar).max(0.0) as usize)
+            .map(|b| {
+                let at = |t: f32| ((t / a.hop) as usize).min(a.detail.len());
+                let part = &a.detail[at(first + b as f32 * bar)..at(first + (b + 1) as f32 * bar)];
+                std::array::from_fn(|c| part.iter().map(|d| d[c] as f32).sum::<f32>() / part.len().max(1) as f32)
+            })
+            .collect();
+        let mean = |part: &[[f32; 3]], c: usize| part.iter().map(|b| b[c]).sum::<f32>() / part.len().max(1) as f32;
+        let mut steps: Vec<(f32, usize)> = (4..bars.len().saturating_sub(3))
+            .map(|b| {
+                let (before, after) = (&bars[b.saturating_sub(8)..b], &bars[b..(b + 8).min(bars.len())]);
+                let sharp = (0..3).map(|c| (bars[b][c] - bars[b - 1][c]).abs()).sum::<f32>();
+                ((0..3).map(|c| (mean(after, c) - mean(before, c)).abs()).sum::<f32>() + sharp * 0.3, b)
+            })
+            .filter(|s| s.0 > 18.0)
+            .collect();
+        steps.sort_by(|x, y| y.0.total_cmp(&x.0));
+        let start = bars.iter().position(|b| b[0] > 20.0).unwrap_or(0);
+        let (mut chosen, mut total) = (vec![start], 0.0);
+        for (score, b) in steps {
+            if chosen.len() < 8 && chosen.iter().all(|c| c.abs_diff(b) >= 8) {
+                chosen.push(b);
+                total += score;
+            }
+        }
+        chosen.sort();
+        (total, chosen.into_iter().map(|b| first + b as f32 * bar).collect())
+    };
+    (0..4).map(pick).max_by(|x, y| x.0.total_cmp(&y.0)).map(|p| p.1).unwrap_or_default()
+}
+
 fn align(onsets: &[f32], hop: f32, bpm: f32) -> Grid {
     let rough = |beat: f32, bins: usize| {
         let mut sums = vec![0.0f32; bins];
@@ -261,6 +297,17 @@ mod tests {
             let found = tempo(&onsets, hop).unwrap();
             assert!((found - bpm).abs() < 0.5, "{bpm} -> {found}");
         }
+    }
+
+    #[test]
+    fn landmarks_sit_where_the_music_changes() {
+        let grid = Grid { bpm: 120.0, offset: 0.5 };
+        let loud = |t: f32| if (32.5..64.5).contains(&t) || t > 96.5 { [220, 200, 120] } else { [90, 20, 60] };
+        let detail = (0..12800).map(|i| loud(i as f32 * 0.01)).collect();
+        let a = Analysis { wave: vec![], grid: Some(grid), key: None, detail, hop: 0.01, loud: 0.0 };
+        let found = landmarks(&a, grid);
+        assert_eq!(found.len(), 4, "{found:?}");
+        assert!(found.iter().zip([0.5, 32.5, 64.5, 96.5]).all(|(a, b)| (a - b).abs() < 0.1), "{found:?}");
     }
 
     #[test]

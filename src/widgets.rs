@@ -33,6 +33,7 @@ pub enum Icon {
     Moon,
     Expand,
     Menu,
+    Up,
 }
 
 pub fn paint_icon(p: &egui::Painter, c: Pos2, icon: Icon, color: Color32) {
@@ -137,6 +138,11 @@ pub fn paint_icon(p: &egui::Painter, c: Pos2, icon: Icon, color: Color32) {
             for y in [-4.5, 0.0, 4.5] {
                 line(&[(-6.0, y), (6.0, y)]);
             }
+        }
+        Icon::Up => {
+            line(&[(-6.0, -6.0), (6.0, -6.0)]);
+            line(&[(0.0, 6.5), (0.0, -2.5)]);
+            line(&[(-3.5, 1.0), (0.0, -2.5), (3.5, 1.0)]);
         }
         Icon::Plus => {
             line(&[(-5.5, 0.0), (5.5, 0.0)]);
@@ -276,8 +282,13 @@ pub fn switch(ui: &mut Ui, on: &mut bool, label: &str, hint: &str) -> Response {
 }
 
 pub fn tab(ui: &mut Ui, label: &str, on: bool) -> Response {
+    wide_tab(ui, label, on, 0.0)
+}
+
+pub fn wide_tab(ui: &mut Ui, label: &str, on: bool, width: f32) -> Response {
     let galley = ui.painter().layout_no_wrap(label.into(), body(14.0), TEXT);
-    let (rect, r) = ui.allocate_exact_size(vec2(galley.size().x + 24.0, 32.0), Sense::click());
+    let width = if width > 0.0 { width } else { galley.size().x + 24.0 };
+    let (rect, r) = ui.allocate_exact_size(vec2(width, 32.0), Sense::click());
     r.widget_info(|| WidgetInfo::selected(Role::Tab, true, on, label));
     let hot = ui.ctx().animate_bool(r.id, r.hovered());
     ui.painter().rect_filled(rect, 8.0, if on { HOVER } else { RAISED.gamma_multiply(hot) });

@@ -11,6 +11,7 @@ mod library;
 mod media;
 mod midi;
 mod playlist;
+mod radio;
 mod sampler;
 mod spectrum;
 mod theme;

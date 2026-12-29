@@ -1,5 +1,6 @@
 use crate::deck::{DeckShared, Reel, Stop, Stream, Strip};
 use crate::dsp::{Master, Shared};
+use crate::radio::Live;
 use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::cpal::{self, ErrorKind};
 use rodio::{ChannelCount, Decoder, DeviceSinkBuilder, MixerDeviceSink, SampleRate, Source};
@@ -9,7 +10,7 @@ use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -24,6 +25,7 @@ struct Load {
 pub const SLOTS: usize = 8;
 const CHUNK: usize = 64;
 type Chunk = [[f32; 2]; CHUNK];
+type Kept = Arc<Mutex<[Option<(u32, Arc<Reel>)>; 2]>>;
 
 struct Voice {
     reel: Arc<Reel>,
@@ -308,6 +310,7 @@ pub struct Engine {
     generation: [u32; 2],
     issued: [u32; 2],
     recording: Option<Recording>,
+    kept: Kept,
     pub decks: [Arc<DeckShared>; 2],
     pub shared: Arc<Shared>,
 }
@@ -403,6 +406,7 @@ impl Engine {
             generation: [0; 2],
             issued: [0; 2],
             recording: None,
+            kept: Default::default(),
             decks,
             shared,
         };
@@ -423,14 +427,29 @@ impl Engine {
     }
 
     pub fn reel(&self, deck: usize, path: PathBuf, wake: impl FnOnce() + Send + 'static) {
-        let (reels, generation) = (self.reels.clone(), self.generation[deck]);
+        let (reels, kept, generation) = (self.reels.clone(), self.kept.clone(), self.generation[deck]);
         std::thread::spawn(move || {
             let reel = File::open(path).ok().and_then(|f| Decoder::try_from(f).ok()).and_then(Reel::read);
             if let Some(reel) = reel {
-                let _ = reels.send((deck, Arc::new(reel), generation));
+                let reel = Arc::new(reel);
+                if let Ok(mut kept) = kept.lock()
+                    && kept[deck].as_ref().is_none_or(|k| k.0 < generation)
+                {
+                    kept[deck] = Some((generation, reel.clone()));
+                }
+                let _ = reels.send((deck, reel, generation));
                 wake();
             }
         });
+    }
+
+    pub fn grab(&self, deck: usize, from: f32, secs: f32) -> Option<Reel> {
+        let reel = self.kept.lock().ok()?[deck].as_ref().filter(|k| k.0 == self.generation[deck])?.1.clone();
+        reel.cut(from, secs)
+    }
+
+    pub fn broadcast(&mut self, deck: usize, live: Live) {
+        self.swap(deck, Some(Stream::new(live)), true);
     }
 
     pub fn scratchable(&self, deck: usize) -> bool {
@@ -478,6 +497,9 @@ impl Engine {
         self.trash.try_iter().for_each(drop);
         self.issued[deck] += 1;
         self.generation[deck] = self.issued[deck];
+        if let Ok(mut kept) = self.kept.lock() {
+            kept[deck] = None;
+        }
         self.decks[deck].cancel_seek();
         self.decks[deck].playing.store(false, Ordering::Relaxed);
         let _ = self.loads.send(Load { deck, stream, play, queued: false, generation: self.generation[deck] });
@@ -524,7 +546,8 @@ impl Engine {
         let file = File::create(&path).map_err(|e| format!("Cannot record to {}: {e}", path.display()))?;
         let rate = self.shared.rate.load(Ordering::Relaxed);
         let (tx, rx) = channel();
-        let thread = std::thread::spawn(move || write_wav(file, rate, rx));
+        let flac = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("flac"));
+        let thread = std::thread::spawn(move || if flac { write_flac(file, rate, rx) } else { write_wav(file, rate, rx) });
         *self.shared.recorder.lock().unwrap() = Some(tx);
         self.recording = Some(Recording { path, thread });
         Ok(())
@@ -545,6 +568,52 @@ impl Drop for Engine {
     fn drop(&mut self) {
         self.stop_recording();
     }
+}
+
+fn write_flac(file: File, rate: u32, rx: Receiver<Vec<[f32; 2]>>) -> std::io::Result<()> {
+    use flacenc::bitsink::ByteSink;
+    use flacenc::component::{BitRepr, StreamInfo};
+    use flacenc::error::Verify;
+    use flacenc::source::{Fill, FrameBuf};
+    const BLOCK: usize = 4096;
+    let odd = |e: String| std::io::Error::other(e);
+    let config = flacenc::config::Encoder::default().into_verified().map_err(|e| odd(e.1.to_string()))?;
+    let mut info = StreamInfo::new(rate as usize, 2, 16).map_err(|e| odd(e.to_string()))?;
+    let mut out = BufWriter::new(file);
+    let header = |info: &StreamInfo| {
+        let mut sink = ByteSink::new();
+        info.write(&mut sink).map_err(|e| odd(e.to_string()))?;
+        let mut bytes = [b"fLaC\x80\0\0\x22", sink.as_slice()].concat();
+        bytes.copy_within(10..12, 8);
+        Ok::<_, std::io::Error>(bytes)
+    };
+    out.write_all(&header(&info)?)?;
+    let mut waiting: Vec<i32> = Vec::new();
+    let mut number = 0;
+    let mut write = |samples: &[i32], out: &mut BufWriter<File>| -> std::io::Result<()> {
+        let mut block = FrameBuf::with_size(2, samples.len() / 2).map_err(|e| odd(e.to_string()))?;
+        block.fill_interleaved(samples).map_err(|e| odd(e.to_string()))?;
+        let frame = flacenc::encode_fixed_size_frame(&config, &block, number, &info).map_err(|e| odd(e.to_string()))?;
+        info.update_frame_info(&frame);
+        number += 1;
+        let mut sink = ByteSink::new();
+        frame.write(&mut sink).map_err(|e| odd(e.to_string()))?;
+        out.write_all(sink.as_slice())
+    };
+    for part in rx {
+        waiting.extend(part.iter().flatten().map(|s| (s.clamp(-1.0, 1.0) * 32767.0) as i32));
+        while waiting.len() >= BLOCK * 2 {
+            let rest = waiting.split_off(BLOCK * 2);
+            write(&waiting, &mut out)?;
+            waiting = rest;
+        }
+    }
+    if waiting.len() >= 64 {
+        write(&waiting, &mut out)?;
+    }
+    out.seek(SeekFrom::Start(0))?;
+    out.write_all(&header(&info)?)?;
+    out.flush()
 }
 
 fn write_wav(file: File, rate: u32, rx: Receiver<Vec<[f32; 2]>>) -> std::io::Result<()> {
@@ -636,6 +705,25 @@ mod tests {
         pull(48000);
         assert!(!engine.adopt(0, next) && engine.finished(0));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn flac_recordings_hold_the_same_sound() {
+        let path = std::env::temp_dir().join(format!("needledrop-{}.flac", std::process::id()));
+        let (tx, rx) = channel();
+        let wave = |i: usize| (std::f32::consts::TAU * 500.0 * i as f32 / 48000.0).sin() * 0.3;
+        for from in (0..100_000).step_by(1000) {
+            tx.send((from..from + 1000).map(|i| [wave(i), -wave(i)]).collect()).unwrap();
+        }
+        drop(tx);
+        write_flac(File::create(&path).unwrap(), 48000, rx).unwrap();
+        let back = Decoder::try_from(File::open(&path).unwrap()).unwrap();
+        assert!((back.total_duration().unwrap().as_secs_f32() - 100_000.0 / 48000.0).abs() < 0.001);
+        let back: Vec<f32> = back.collect();
+        assert_eq!(back.len(), 200_000);
+        assert!(back.chunks(2).enumerate().all(|(i, f)| (f[0] - wave(i)).abs() < 1e-4 && (f[1] + wave(i)).abs() < 1e-4));
+        assert!(std::fs::metadata(&path).unwrap().len() < 300_000);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

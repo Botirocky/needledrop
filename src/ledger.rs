@@ -11,6 +11,7 @@ pub struct Note {
     pub bpm: Option<f32>,
     pub key: Option<Tone>,
     pub loud: Option<f32>,
+    pub at: f32,
 }
 
 impl Note {
@@ -52,6 +53,10 @@ impl Ledger {
 
     pub fn get(&self, path: &Path) -> Note {
         self.notes.get(path).copied().unwrap_or_default()
+    }
+
+    pub fn all(&self) -> impl Iterator<Item = (&PathBuf, &Note)> {
+        self.notes.iter()
     }
 
     pub fn edit(&mut self, path: &Path, change: impl FnOnce(&mut Note)) {

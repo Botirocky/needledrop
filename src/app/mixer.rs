@@ -273,13 +273,15 @@ impl Needledrop {
         });
         inside(ui, line(80.0, 32.0), "blend", |ui| {
             ui.horizontal(|ui| {
-                let width = inner.width() - 48.0;
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let width = inner.width() - 40.0 - 78.0 - 8.0;
                 let fader =
-                    Fader { label: "Blend length", min: 2.0, max: 20.0, rest: Some(8.0), step: 1.0, ticks: 10, width };
+                    Fader { label: "Blend length", min: 2.0, max: 20.0, rest: Some(8.0), step: 1.0, ticks: if width > 100.0 { 10 } else { 4 }, width };
                 fader.show(ui, &mut self.saved.mix_secs).on_hover_text("Blend length");
                 let (r, _) = ui.allocate_exact_size(vec2(40.0, 32.0), Sense::hover());
                 let text = format!("{:.0} s", self.saved.mix_secs);
-                ui.painter().text(r.right_center(), Align2::RIGHT_CENTER, text, mono(13.0), TEXT);
+                ui.painter().text(r.center(), Align2::CENTER_CENTER, text, mono(13.0), TEXT);
+                self.blend_choice(ui, 78.0);
             });
         });
         for d in 0..2 {
@@ -376,7 +378,7 @@ impl Needledrop {
                 let recording = self.engine.as_ref().is_some_and(|e| e.recording());
                 let label = if recording { "Stop" } else { "Rec" };
                 let r = text_button(ui, Some(Icon::Record), label, recording);
-                if r.on_hover_text("Record the mix to a WAV file").clicked() {
+                if r.on_hover_text("Record the mix to a FLAC or WAV file, with a cue sheet of the tracks").clicked() {
                     self.toggle_recording(&ctx);
                 }
                 if self.engine.as_ref().is_some_and(|e| e.phones_open()) {

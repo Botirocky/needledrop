@@ -20,7 +20,7 @@ pub enum Remote {
 #[cfg(target_os = "linux")]
 pub struct Media {
     controls: souvlaki::MediaControls,
-    shown: Option<(PathBuf, bool, Option<PathBuf>, u32)>,
+    shown: Option<(PathBuf, String, Option<PathBuf>, u32)>,
     state: Option<(bool, bool)>,
     reported: (f32, std::time::Instant),
     volume: f32,
@@ -61,7 +61,7 @@ impl Media {
     pub fn update(&mut self, track: Option<&Track>, seconds: f32, art: Option<&Path>, playing: bool, at: f32, volume: f32) {
         use souvlaki::{MediaMetadata, MediaPlayback, MediaPosition};
         use std::time::Duration;
-        let key = track.map(|t| (t.path.clone(), art.is_some(), art.map(Path::to_path_buf), seconds as u32));
+        let key = track.map(|t| (t.path.clone(), t.title.clone(), art.map(Path::to_path_buf), seconds as u32));
         if key != self.shown {
             self.shown = key;
             self.state = None;

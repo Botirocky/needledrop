@@ -1,5 +1,6 @@
 use crate::dsp::{load, Coef, State};
 use rodio::Source;
+use std::collections::VecDeque;
 use std::f32::consts::FRAC_PI_2;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -65,6 +66,12 @@ impl Reel {
         }
         frames.shrink_to_fit();
         (frames.len() > 8).then_some(Self { frames, rate })
+    }
+
+    pub fn cut(&self, from: f32, secs: f32) -> Option<Self> {
+        let at = |t: f32| ((t.max(0.0) as f64 * self.rate) as usize).min(self.frames.len());
+        let frames = self.frames[at(from)..at(from + secs)].to_vec();
+        (frames.len() > 64).then_some(Self { frames, rate: self.rate })
     }
 
     pub fn synth(frames: Vec<[f32; 2]>, rate: u32) -> Self {
@@ -391,6 +398,12 @@ pub struct Stream {
     replay: Option<usize>,
     gain: f32,
     head: Option<Head>,
+    pool: Vec<[f32; 2]>,
+    read_to: usize,
+    drift: f64,
+    ready: VecDeque<[f32; 2]>,
+    lock: bool,
+    tempo: f64,
 }
 
 impl Stream {
@@ -410,20 +423,35 @@ impl Stream {
             replay: None,
             gain: 1.0,
             head: None,
+            pool: Vec::new(),
+            read_to: 0,
+            drift: 0.0,
+            ready: VecDeque::new(),
+            lock: false,
+            tempo: 1.0,
         }
+    }
+
+    fn drain(&mut self) {
+        self.pool.clear();
+        self.ready.clear();
+        self.read_to = 0;
+        self.drift = 0.0;
     }
 
     pub fn give(&mut self, reel: Arc<Reel>) {
         let at = self.frame() as f64 - 3.0 + self.frac;
+        self.drain();
         self.tape.clear();
         self.replay = None;
         self.head = Some(Head::new(reel, at.max(0.0)));
     }
 
     fn frame(&self) -> u64 {
+        let waiting = (self.pool.len() - self.read_to) as u64 + (self.ready.len() as f64 * self.tempo) as u64;
         match self.replay {
-            Some(i) => self.frames - self.tape.len() as u64 + i as u64,
-            None => self.frames,
+            Some(i) => self.frames.saturating_sub(waiting + self.tape.len() as u64) + i as u64,
+            None => self.frames.saturating_sub(waiting),
         }
     }
 
@@ -447,6 +475,7 @@ impl Stream {
         if self.src.try_seek(Duration::from_secs_f64(secs)).is_err() {
             return false;
         }
+        self.drain();
         self.frames = (secs * self.rate()) as u64;
         self.frac = 4.0;
         self.history = Default::default();
@@ -472,7 +501,63 @@ impl Stream {
         Some(frame)
     }
 
-    fn fetch(&mut self, loop_secs: f32) -> Option<[f32; 2]> {
+    fn paced(&mut self, tempo: f64) -> Option<[f32; 2]> {
+        if let Some(f) = self.ready.pop_front() {
+            return Some(f);
+        }
+        if tempo == 1.0 {
+            if let Some(f) = self.pool.get(self.read_to).copied() {
+                self.read_to += 1;
+                return Some(f);
+            }
+            self.drain();
+            return self.read();
+        }
+        self.tempo = tempo;
+        let hop = (self.rate() * 0.04) as usize;
+        let reach = (self.rate() * 0.01) as usize;
+        let at = self.read_to;
+        let ideal = (at as f64 + self.drift + (tempo - 1.0) * hop as f64).max(0.0);
+        let need = (ideal as usize + reach + 8).max(at) + hop * 2;
+        while self.pool.len() < need {
+            match self.read() {
+                Some(f) => self.pool.push(f),
+                None => {
+                    let rest = self.pool.split_off(at);
+                    self.drain();
+                    self.ready.extend(rest);
+                    return self.ready.pop_front();
+                }
+            }
+        }
+        let mono = |i: usize| self.pool[i][0] + self.pool[i][1];
+        let score = |start: usize| {
+            let (mut dot, mut energy) = (0.0f32, 1e-6f32);
+            for k in (0..hop.min(1024)).step_by(4) {
+                let x = mono(start + k);
+                dot += x * mono(at + k);
+                energy += x * x;
+            }
+            dot / energy.sqrt()
+        };
+        let best = |range: &mut dyn Iterator<Item = usize>| range.max_by(|a, b| score(*a).total_cmp(&score(*b))).unwrap_or(at);
+        let low = (ideal as usize).saturating_sub(reach);
+        let rough = best(&mut (low..=ideal as usize + reach).step_by(8));
+        let start = best(&mut (rough.saturating_sub(7)..=rough + 7));
+        for i in 0..hop {
+            let w = 0.5 - 0.5 * (std::f32::consts::PI * (i as f32 + 0.5) / hop as f32).cos();
+            let (old, new) = (self.pool[at + i], self.pool[start + i]);
+            self.ready.push_back(std::array::from_fn(|c| old[c] + (new[c] - old[c]) * w));
+        }
+        self.drift = ideal - start as f64;
+        self.read_to = start + hop;
+        let old = self.read_to.saturating_sub(hop + reach);
+        self.pool.drain(..old);
+        self.read_to -= old;
+        self.ready.pop_front()
+    }
+
+    fn fetch(&mut self, loop_secs: f32, tempo: f64) -> Option<[f32; 2]> {
         if let Some(i) = self.replay {
             if i < self.tape.len() {
                 self.replay = Some(i + 1);
@@ -487,9 +572,9 @@ impl Stream {
         }
         if loop_secs <= 0.0 {
             self.tape.clear();
-            return self.read();
+            return self.paced(tempo);
         }
-        let frame = self.read();
+        let frame = self.paced(tempo);
         if let Some(f) = frame {
             self.tape.push(f);
         }
@@ -502,10 +587,12 @@ impl Stream {
     }
 
     pub fn next(&mut self, speed: f32, loop_secs: f32, out_rate: f64) -> Option<[f32; 2]> {
+        let stretched = self.lock && (speed - 1.0).abs() > 1e-4;
+        let (tempo, speed) = if stretched { (speed as f64, 1.0) } else { (1.0, speed) };
         while self.frac >= 1.0 {
             self.frac -= 1.0;
             self.history.rotate_left(1);
-            self.history[3] = match (self.done, self.fetch(loop_secs)) {
+            self.history[3] = match (self.done, self.fetch(loop_secs, tempo)) {
                 (false, Some(f)) => f,
                 (false, None) => {
                     self.done = true;
@@ -787,6 +874,7 @@ impl Strip {
         }
         let seek = self.shared.seek.load(Ordering::Acquire);
         if let Some(stream) = &mut self.stream {
+            stream.lock = self.drive.lock;
             if seek != NO_SEEK {
                 if !stream.seek(seek as f64 / 1e6) {
                     self.shared.seek_failed.store(true, Ordering::Relaxed);
@@ -850,6 +938,7 @@ impl Strip {
             if next.is_none() && playing && self.shared.seek.load(Ordering::Acquire) == NO_SEEK {
                 if let Some((fresh, generation)) = self.queued.take() {
                     self.spent = Some(std::mem::replace(stream, fresh));
+                    stream.lock = self.drive.lock;
                     next = stream.next(speed, length, rate);
                     self.shared.pos.store(0, Ordering::Relaxed);
                     self.shared.ready.store(false, Ordering::Release);
@@ -944,7 +1033,7 @@ mod tests {
         let mut out = Vec::new();
         for i in 0..1000 {
             let len = if i < 350 { 0.1 } else { 0.0 };
-            out.push(s.fetch(len).unwrap()[0]);
+            out.push(s.fetch(len, 1.0).unwrap()[0]);
         }
         assert_eq!(out[99..102], [99.0, 0.0, 1.0]);
         assert_eq!(out[199..202], [99.0, 0.0, 1.0]);
@@ -957,7 +1046,7 @@ mod tests {
         while s.next(1.0, 0.0, 1000.0).is_some() {}
         assert!(s.seek(2.0));
         assert!((s.position() - 2.0).abs() < 0.01);
-        assert!((s.fetch(0.0).unwrap()[0] - 2000.0).abs() < 2.0);
+        assert!((s.fetch(0.0, 1.0).unwrap()[0] - 2000.0).abs() < 2.0);
     }
 
     #[test]
@@ -1029,6 +1118,27 @@ mod tests {
             assert!(((h.at - from) / 57600.0 - 1.0).abs() < 0.01);
             assert!(out.iter().fold(0.0f32, |m, s| m.max(s.abs())) < 0.75);
         }
+    }
+
+    #[test]
+    fn streams_change_tempo_without_changing_the_pitch() {
+        for tempo in [0.5f32, 0.8, 1.5, 2.0] {
+            let data: Vec<f32> = (0..192000).map(|i| (i as f32 / 48000.0 * 440.0 * std::f32::consts::TAU).sin() * 0.5).collect();
+            let mut s = Stream::new(SamplesBuffer::new(ChannelCount::new(1).unwrap(), SampleRate::new(48000).unwrap(), data));
+            s.lock = true;
+            let mut out: Vec<f32> = (0..48000).map(|_| s.next(tempo, 0.0, 48000.0).unwrap()[0]).collect();
+            assert!((s.position() - tempo).abs() < 0.08, "{tempo}: {}", s.position());
+            assert!((pitch(&out[4800..]) - 440.0).abs() < 5.0, "{tempo}: {}", pitch(&out[4800..]));
+            assert!(out.chunks(480).skip(1).all(|c| c.iter().fold(0.0f32, |m, v| m.max(v.abs())) > 0.4));
+            out.extend(std::iter::from_fn(|| s.next(tempo, 0.0, 48000.0)).map(|f| f[0]));
+            assert!((out.len() as f32 / 192000.0 * tempo - 1.0).abs() < 0.03, "{tempo}: {}", out.len());
+            assert!(out.windows(2).all(|w| (w[1] - w[0]).abs() < 0.1));
+        }
+        let mut s = ramp(48000, 48000);
+        s.lock = true;
+        assert!((0..10000).all(|_| s.next(1.3, 0.0, 48000.0).is_some()));
+        let out: Vec<f32> = (0..20000).map(|_| s.next(1.0, 0.0, 48000.0).unwrap()[0]).collect();
+        assert!(out[4000..].windows(2).all(|w| (w[1] - w[0] - 1.0).abs() < 0.01));
     }
 
     #[test]

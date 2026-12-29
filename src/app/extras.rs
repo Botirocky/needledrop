@@ -71,7 +71,7 @@ impl Needledrop {
         all.into_iter().map(|t| t.0).collect()
     }
 
-    fn scramble<T>(&mut self, items: &mut [T]) {
+    pub fn scramble<T>(&mut self, items: &mut [T]) {
         for i in (1..items.len()).rev() {
             items.swap(i, self.random(i + 1));
         }
@@ -124,7 +124,22 @@ impl Needledrop {
                     self.show_list(name, tracks);
                 }
             }
+            for rule in self.saved.rules.clone() {
+                let r = ui.button(&rule.name).on_hover_text("Right-click to change the rules");
+                if r.secondary_clicked() {
+                    self.rule = Some(rule);
+                    ui.close();
+                } else if r.clicked() {
+                    self.build_list(&rule);
+                }
+            }
+            if ui.button("Build your own").clicked() {
+                self.rule = Some(tools::Rule::default());
+            }
             ui.separator();
+            if ui.button("Listening statistics").clicked() {
+                self.stats_open = true;
+            }
             if ui.button("Shuffle the order").clicked() {
                 self.shuffle_order();
             }
@@ -236,9 +251,7 @@ impl Needledrop {
         if left <= 0.0 {
             self.sleep = None;
             self.finish_mix_now();
-            if let Some(e) = &self.engine {
-                (0..2).for_each(|d| e.play(d, false));
-            }
+            (0..2).for_each(|d| self.halt(d));
             self.notice = Some("The sleep timer stopped the music".into());
         } else {
             ctx.request_repaint_after(Duration::from_secs_f32((left - FADE_OUT).clamp(0.05, 60.0)));

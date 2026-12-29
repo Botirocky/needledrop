@@ -76,6 +76,10 @@ impl Track {
         track
     }
 
+    pub fn live(&self) -> bool {
+        self.path.to_str().is_some_and(crate::radio::is_address)
+    }
+
     pub fn group(&self) -> &str {
         match (self.album_artist.is_empty(), self.artist.is_empty()) {
             (false, _) => &self.album_artist,
@@ -162,6 +166,46 @@ pub fn cover(path: &Path) -> Option<image::DynamicImage> {
     embedded(path)
         .and_then(|bytes| image::load_from_memory(&bytes).ok())
         .or_else(|| image::load_from_memory(&std::fs::read(beside(path)?).ok()?).ok())
+        .or_else(|| image::load_from_memory(&std::fs::read(stored(path, "covers", "jpg")?).ok()?).ok())
+}
+
+fn pick_cover(json: &str, track: &Track) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let own = fold(&track.artist);
+    value["results"].as_array()?.iter().find_map(|v| {
+        let artist = fold(v["artistName"].as_str()?);
+        let first = own.split([',', '&', ';']).next().unwrap_or(&own).trim();
+        let same = own.is_empty() || artist.contains(first) || own.contains(&artist);
+        let small = v["artworkUrl100"].as_str().filter(|_| same)?;
+        Some(small.replace("100x100", "600x600"))
+    })
+}
+
+pub fn find_cover(track: &Track, paths: &[PathBuf]) -> Result<(), String> {
+    let agent: ureq::Agent =
+        ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(20))).build().into();
+    let agent = |url: &str| agent.get(url).header("User-Agent", "Needledrop music player");
+    let failed = |e: ureq::Error| format!("Cannot reach the cover service: {e}");
+    let mut found = None;
+    for (name, kind) in [(&track.album, "album"), (&track.title, "song")] {
+        if name.is_empty() || found.is_some() {
+            continue;
+        }
+        let term = format!("{} {name}", track.artist);
+        let request = agent("https://itunes.apple.com/search");
+        let request = request.query_pairs([("term", term.trim()), ("entity", kind), ("limit", "10")]);
+        let text = request.call().map_err(failed)?.body_mut().read_to_string().map_err(failed)?;
+        found = pick_cover(&text, track);
+    }
+    let url = found.ok_or("No cover found for this track")?;
+    let bytes = agent(&url).call().map_err(failed)?.body_mut().read_to_vec().map_err(failed)?;
+    image::load_from_memory(&bytes).map_err(|_| "The cover that came back cannot be read")?;
+    for path in paths {
+        let Some(file) = stored(path, "covers", "jpg") else { continue };
+        let _ = file.parent().map(std::fs::create_dir_all);
+        std::fs::write(file, &bytes).map_err(|e| format!("Cannot save the cover: {e}"))?;
+    }
+    Ok(())
 }
 
 pub fn thumbnail(img: &image::DynamicImage, size: u32) -> ColorImage {
@@ -234,15 +278,15 @@ pub fn lyrics(path: &Path) -> Lyrics {
             let text = tag.get_string(ItemKey::Lyrics).or_else(|| tag.get_string(ItemKey::UnsyncLyrics))?;
             Some(text.to_string())
         })
-        .or_else(|| std::fs::read_to_string(stored_lyrics(path)?).ok());
+        .or_else(|| std::fs::read_to_string(stored(path, "lyrics", "lrc")?).ok());
     text.map(|t| parse_lyrics(&t)).unwrap_or_default()
 }
 
-pub fn stored_lyrics(path: &Path) -> Option<PathBuf> {
+fn stored(path: &Path, folder: &str, kind: &str) -> Option<PathBuf> {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hash = DefaultHasher::new();
     path.hash(&mut hash);
-    Some(eframe::storage_dir("needledrop")?.join("lyrics").join(format!("{:016x}.lrc", hash.finish())))
+    Some(eframe::storage_dir("needledrop")?.join(folder).join(format!("{:016x}.{kind}", hash.finish())))
 }
 
 fn pick_lyrics(json: &str) -> Option<String> {
@@ -277,7 +321,7 @@ pub fn find_lyrics(track: &Track) -> Result<Lyrics, String> {
         text = ask("https://lrclib.net/api/search", named)?;
     }
     let text = text.ok_or("No lyrics found for this track")?;
-    if let Some(file) = stored_lyrics(&track.path) {
+    if let Some(file) = stored(&track.path, "lyrics", "lrc") {
         let _ = file.parent().map(std::fs::create_dir_all);
         let _ = std::fs::write(file, &text);
     }
@@ -501,6 +545,15 @@ mod tests {
         let t = tint(&blue).unwrap();
         assert!(t.b() > t.r() && luminance(t) > 0.25, "{t:?}");
         assert!(tint(&ColorImage::filled([32, 32], Color32::from_gray(90))).is_none());
+    }
+
+    #[test]
+    fn covers_must_come_from_the_same_artist() {
+        let json = r#"{"results":[{"artistName":"Other","artworkUrl100":"http://a/100x100bb.jpg"},
+            {"artistName":"Árgy & Omnya","artworkUrl100":"http://b/100x100bb.jpg"}]}"#;
+        let track = |artist: &str| Track { artist: artist.into(), ..Default::default() };
+        assert_eq!(pick_cover(json, &track("Argy, Omnya")).unwrap(), "http://b/600x600bb.jpg");
+        assert!(pick_cover(json, &track("Nobody")).is_none());
     }
 
     #[test]

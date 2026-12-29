@@ -12,6 +12,8 @@ pub struct Rig {
     outputs: Vec<String>,
     pub learning: Option<Action>,
     pressed: HashSet<(u8, u8)>,
+    knobs: HashMap<(u8, u8), (f32, f32)>,
+    grabbed: [bool; audio::SLOTS],
     search: String,
 }
 
@@ -50,13 +52,31 @@ impl Needledrop {
 
     pub fn set_sample(&mut self, ctx: &egui::Context, slot: usize, file: Option<PathBuf>) {
         self.saved.samples[slot] = file;
+        self.rig.grabbed[slot] = false;
         self.fill_sample(ctx, slot);
     }
 
     pub fn sample_name(&self, slot: usize) -> String {
         match &self.saved.samples[slot] {
+            _ if self.rig.grabbed[slot] => "Grabbed".into(),
             Some(f) => f.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
             None => sampler::NAMES[slot].into(),
+        }
+    }
+
+    pub fn grab_sample(&mut self, slot: usize, d: usize, beats: f32) {
+        let deck = &self.decks[d];
+        let (from, size) = if deck.looping {
+            (deck.loop_from, deck.loop_size)
+        } else {
+            (self.grid(d).map_or(self.position(d), |g| g.floor(self.position(d), 1.0)), beats)
+        };
+        match self.engine.as_ref().and_then(|e| e.grab(d, from, size * self.beat(d))) {
+            Some(reel) => {
+                self.rig.reels[slot] = Some(Arc::new(reel));
+                self.rig.grabbed[slot] = true;
+            }
+            None => self.error = Some(format!("Deck {} has nothing to grab yet", dj::NAMES[d])),
         }
     }
 
@@ -106,7 +126,13 @@ impl Needledrop {
                     self.pick_sample(&ctx, slot);
                     ui.close();
                 }
-                if self.saved.samples[slot].is_some() && ui.button(format!("Back to {}", sampler::NAMES[slot])).clicked() {
+                for d in 0..2 {
+                    if ui.button(format!("Grab 4 beats, or the loop, from deck {}", dj::NAMES[d])).clicked() {
+                        self.grab_sample(slot, d, 4.0);
+                        ui.close();
+                    }
+                }
+                if (self.saved.samples[slot].is_some() || self.rig.grabbed[slot]) && ui.button(format!("Back to {}", sampler::NAMES[slot])).clicked() {
                     set = Some(None);
                     ui.close();
                 }
@@ -141,15 +167,55 @@ impl Needledrop {
                 self.saved.midi.push((key.0, key.1, action));
                 self.rig.learning = None;
                 self.rig.pressed.insert(key);
+                self.rig.knobs.insert(key, (value, f32::NAN));
                 continue;
             }
             let down = value >= 0.5 || (note && value > 0.0);
             let edge = if down { self.rig.pressed.insert(key) } else { self.rig.pressed.remove(&key) };
             let Some(action) = self.saved.midi.iter().find(|b| (b.0, b.1) == key).map(|b| b.2) else { continue };
             if self.saved.view == View::Mixer || matches!(action, Action::Master) {
-                self.act(ctx, action, signal, edge.then_some(down));
+                if note || self.caught(key, value, action) {
+                    self.act(ctx, action, signal, edge.then_some(down));
+                }
+                if let Some(knob) = self.level(action).filter(|_| !note) {
+                    self.rig.knobs.entry(key).or_insert((value, f32::NAN)).0 = value;
+                    if self.rig.knobs[&key].1.is_infinite() {
+                        self.rig.knobs.insert(key, (value, knob));
+                    }
+                }
             }
         }
+    }
+
+    fn level(&self, action: Action) -> Option<f32> {
+        let half = |v: f32| (v + 1.0) / 2.0;
+        Some(match action {
+            Action::Tempo(d) => half((self.decks[d].speed - 1.0) / 0.1),
+            Action::Volume(d) => self.decks[d].fader,
+            Action::Trim(d) => half(self.decks[d].trim / 12.0),
+            Action::High(d) => half(self.decks[d].high),
+            Action::Mid(d) => half(self.decks[d].mid),
+            Action::Low(d) => half(self.decks[d].low),
+            Action::Filter(d) => half(self.decks[d].filter),
+            Action::Echo(d) => self.decks[d].echo,
+            Action::Reverb(d) => self.decks[d].reverb,
+            Action::Effect(d) => self.decks[d].fx_amount,
+            Action::Cross => self.cross,
+            Action::Master => self.saved.volume,
+            _ => return None,
+        })
+    }
+
+    fn caught(&mut self, key: (u8, u8), value: f32, action: Action) -> bool {
+        let Some(now) = self.level(action).filter(|_| self.saved.pickup) else { return true };
+        let (before, left) = self.rig.knobs.get(&key).copied().unwrap_or((f32::NAN, f32::NAN));
+        let holding = (left - now).abs() < 0.002;
+        let crossed = (before - now) * (value - now) <= 0.0;
+        let caught = holding || crossed || (value - now).abs() < 0.05;
+        if caught {
+            self.rig.knobs.insert(key, (value, f32::INFINITY));
+        }
+        caught
     }
 
     fn act(&mut self, ctx: &egui::Context, action: Action, signal: Signal, edge: Option<bool>) {
@@ -271,6 +337,8 @@ impl Needledrop {
                 .font(body(13.0))
                 .color(MUTED),
         );
+        let hint = "A knob takes over once it passes the value on screen, so nothing jumps";
+        switch(ui, &mut self.saved.pickup, "Pick up knobs softly", hint);
         search(ui, Id::unique("midi filter"), &mut self.rig.search, "Search controls", 460.0);
         let words = library::words(&self.rig.search);
         let all: Vec<(Action, String)> = Action::all()
@@ -278,7 +346,7 @@ impl Needledrop {
             .map(|a| (a, a.name()))
             .filter(|(_, name)| words.iter().all(|w| library::fold(name).contains(w)))
             .collect();
-        ScrollArea::vertical().max_height(300.0).auto_shrink([false, false]).show_rows(ui, 36.0, all.len(), |ui, range| {
+        ScrollArea::vertical().max_height(260.0).auto_shrink([false, false]).show_rows(ui, 36.0, all.len(), |ui, range| {
             for (action, name) in &all[range] {
                 let bound = self.saved.midi.iter().find(|b| b.2 == *action).copied();
                 ui.allocate_ui(vec2(448.0, 36.0), |ui| {

@@ -12,7 +12,7 @@ impl Needledrop {
             .show(ui, |ui| self.bar(ui));
         Panel::left("sidebar")
             .default_size(320.0)
-            .size_range(260.0..=460.0)
+            .size_range(280.0..=460.0)
             .resizable(true)
             .frame(Frame::new().fill(PANEL).inner_margin(Margin { left: 16, right: 12, top: 12, bottom: 0 }))
             .show(ui, |ui| self.sidebar(ui));
@@ -41,8 +41,10 @@ impl Needledrop {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            for (which, name) in [(Tab::Collection, "Collection"), (Tab::Playing, "Now playing")] {
-                if tab(ui, name, self.saved.tab == which).clicked() {
+            let width = (ui.available_width() - 12.0) / 4.0;
+            let tabs = [(Tab::Collection, "Collection", 14.0), (Tab::Radio, "Radio", -8.0), (Tab::Queue, "Queue", -6.0), (Tab::Playing, "Playing", 0.0)];
+            for (which, name, extra) in tabs {
+                if wide_tab(ui, name, self.saved.tab == which, width + extra).clicked() {
                     self.saved.tab = which;
                 }
             }
@@ -50,6 +52,8 @@ impl Needledrop {
         ui.add_space(4.0);
         match self.saved.tab {
             Tab::Collection => self.collection(ui),
+            Tab::Radio => self.radio(ui),
+            Tab::Queue => self.up_next(ui),
             Tab::Playing => self.now_playing(ui),
         }
     }
@@ -84,7 +88,12 @@ impl Needledrop {
                 }
             }
             let kind = track.path.extension().map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
-            let mut facts = vec![kind];
+            let on_air = self.decks[live].on_air.as_ref();
+            let mut facts = match on_air {
+                Some(o) if self.playing(live) || o.connecting => vec![o.state().into(), o.station.about.clone()],
+                Some(o) => vec![o.station.about.clone()],
+                None => vec![kind],
+            };
             if track.bitrate > 0 {
                 facts.push(format!("{} kbps", track.bitrate));
             }
@@ -100,12 +109,24 @@ impl Needledrop {
             ui.add_space(4.0);
             ui.label(RichText::new(facts.join("  ")).font(mono(12.0)).color(MUTED));
             ui.add_space(6.0);
-            let note = self.note(&track);
-            let (row, _) = ui.allocate_exact_size(vec2(120.0, 24.0), Sense::hover());
-            if let Some(stars) = stars(ui, row, Id::unique("playing stars"), note.stars, true) {
-                self.rate(&track.path, stars);
+            if !track.live() {
+                let note = self.note(&track);
+                let (row, _) = ui.allocate_exact_size(vec2(120.0, 24.0), Sense::hover());
+                if let Some(stars) = stars(ui, row, Id::unique("playing stars"), note.stars, true) {
+                    self.rate(&track.path, stars);
+                }
             }
             ui.add_space(12.0);
+            if self.cover(live).is_none() && !track.live() {
+                let busy = self.fetching_cover;
+                ui.add_enabled_ui(!busy, |ui| {
+                    let r = text_button(ui, Some(Icon::Search), if busy { "Searching" } else { "Find cover online" }, false);
+                    if r.on_hover_text("Sends the artist, album and title to the iTunes catalogue").clicked() {
+                        self.fetch_cover(&ctx);
+                    }
+                });
+                ui.add_space(4.0);
+            }
             if self.decks[live].lyrics.lines.is_empty() {
                 let busy = self.fetching.is_some();
                 ui.add_enabled_ui(!busy, |ui| {
@@ -159,7 +180,7 @@ impl Needledrop {
             self.show_current();
             self.saved.tab = Tab::Playing;
         }
-        let right = Rect::from_min_max(pos2(rect.right() - (rect.width() * 0.28).clamp(300.0, 440.0), rect.top()), rect.max);
+        let right = Rect::from_min_max(pos2(rect.right() - (rect.width() * 0.28).clamp(350.0, 460.0), rect.top()), rect.max);
         let mid = Rect::from_min_max(pos2(art.right() + 16.0, rect.top()), pos2(right.left() - 24.0, rect.bottom()));
 
         let p = ui.painter().clone();
@@ -238,9 +259,8 @@ impl Needledrop {
                     self.show_view(View::Mixer);
                 }
                 self.sleep_button(ui);
-                if icon_button(ui, Icon::Expand, "Full screen (F11)", false).clicked() {
-                    self.set_stage(&ctx, true);
-                }
+                self.view_button(ui);
+                self.pace_button(ui);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let width = (ui.available_width() - 40.0).clamp(80.0, 180.0);
                     let old = self.saved.volume;
@@ -257,10 +277,20 @@ impl Needledrop {
         });
     }
 
-    fn seek_bar(&mut self, ui: &mut Ui, rect: Rect, d: usize) {
+    pub fn seek_bar(&mut self, ui: &mut Ui, rect: Rect, d: usize) {
         let duration = self.decks[d].duration;
         let pos = self.decks[d].seeking.unwrap_or_else(|| self.position(d)).min(duration.max(0.0));
         let p = ui.painter().clone();
+        if let Some(o) = &self.decks[d].on_air {
+            let on = self.playing(d) || o.connecting;
+            let text = if on { format!("{}  {}", o.state(), clock(self.position(d))) } else { "Stopped, press play to listen again".into() };
+            if on {
+                p.circle_filled(pos2(rect.left() + 5.0, rect.center().y), 4.0, if o.state() == "Live" { RED } else { MUTED });
+            }
+            let area = Rect::from_min_max(rect.min + vec2(if on { 18.0 } else { 0.0 }, 0.0), rect.max);
+            line(&p, area, &text, mono(12.0), SECOND, Align::Min);
+            return;
+        }
         let w = if duration >= 3600.0 { 60.0 } else { 44.0 };
         let loaded = self.decks[d].track.is_some();
         if loaded {
@@ -270,6 +300,11 @@ impl Needledrop {
         }
         let wave = Rect::from_min_max(rect.min + vec2(w + 4.0, 0.0), rect.max - vec2(w + 4.0, 0.0));
         waveform(&p, wave, self.analysis(d).map_or(&[], |a| &a.wave), pos / duration.max(0.1));
+        if let (Some(from), true) = (self.part.0, d == self.live && duration > 0.0) {
+            let x = |at: f32| wave.left() + wave.width() * (at / duration).clamp(0.0, 1.0);
+            let to = self.part.1.map_or(x(from) + 1.5, x);
+            p.rect_filled(Rect::from_x_y_ranges(x(from)..=to, wave.y_range().expand(3.0)), 2.0, accent().gamma_multiply(0.35));
+        }
         let r = ui.interact(wave, Id::unique("seek"), Sense::click_and_drag());
         r.widget_info(|| WidgetInfo::slider(loaded, pos as f64, "Position"));
         if !loaded || duration <= 0.0 {
@@ -334,10 +369,10 @@ impl Needledrop {
         });
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            for (page, name) in ["General", "Sound devices", "MIDI controller"].into_iter().enumerate() {
+            for (page, name) in ["General", "Sound devices", "MIDI controller", "Keyboard"].into_iter().enumerate() {
                 if tab(ui, name, self.settings_page == page).clicked() {
                     self.settings_page = page;
-                    if page > 0 {
+                    if page == 1 || page == 2 {
                         self.look_for_gear(&ctx);
                     }
                 }
@@ -347,6 +382,7 @@ impl Needledrop {
         match self.settings_page {
             1 => return self.sound_settings(ui),
             2 => return self.midi_settings(ui),
+            3 => return self.key_settings(ui),
             _ => {}
         }
         ui.label(RichText::new("Music folders").font(medium(15.0)));
@@ -377,17 +413,20 @@ impl Needledrop {
             ui.add_space(12.0);
             ui.add_enabled_ui(self.saved.automix, |ui| {
                 let fader =
-                    Fader { label: "Crossfade length", min: 2.0, max: 20.0, rest: Some(8.0), step: 1.0, ticks: 10, width: 200.0 };
+                    Fader { label: "Crossfade length", min: 2.0, max: 20.0, rest: Some(8.0), step: 1.0, ticks: 10, width: 150.0 };
                 fader.show(ui, &mut self.saved.mix_secs);
                 ui.label(RichText::new(format!("{:.0} s", self.saved.mix_secs)).font(mono(13.0)));
+                self.blend_choice(ui, 84.0);
             });
         });
         switch(ui, &mut self.saved.normalize, "Even out loudness", "Uses the ReplayGain values stored in your files");
         if switch(ui, &mut self.saved.limiter, "Limiter", "Catches peaks so boosted bands do not distort").changed() {
             self.tune();
         }
+        switch(ui, &mut self.saved.carry_on, "Carry on in long tracks", "Tracks over 20 minutes start where you left them");
         ui.add_space(12.0);
         ui.label(RichText::new("Look").font(medium(15.0)));
         switch(ui, &mut self.saved.tinted, "Color from the cover", "The accent color follows the album art");
+        self.swatches(ui);
     }
 }
