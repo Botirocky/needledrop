@@ -21,9 +21,274 @@ pub enum Param {
     EchoTime,
     Loop,
     ReplayGain,
+    LoopStart,
+    Slip,
+    Reverse,
+    Bend,
+    KeyLock,
+    Pitch,
+    FxKind,
+    FxAmount,
+    FxPeriod,
+    Grid,
+    Listen,
 }
 
-const PARAMS: usize = 14;
+const PARAMS: usize = 25;
+const NO_HOLD: u64 = u64::MAX;
+const FADE: u32 = 256;
+pub const REEL_MINUTES: usize = 25;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Stop {
+    Brake = 1,
+    Spinback = 2,
+}
+
+pub struct Reel {
+    frames: Vec<[i16; 2]>,
+    rate: f64,
+}
+
+impl Reel {
+    pub fn read(src: impl Source + Send + 'static) -> Option<Self> {
+        let mut stream = Stream::new(src);
+        let rate = stream.rate();
+        let most = REEL_MINUTES * 60 * rate as usize;
+        let mut frames = Vec::new();
+        while let Some(f) = stream.read() {
+            if frames.len() >= most {
+                return None;
+            }
+            frames.push(f.map(|s| (s.clamp(-1.0, 1.0) * 32767.0) as i16));
+        }
+        frames.shrink_to_fit();
+        (frames.len() > 8).then_some(Self { frames, rate })
+    }
+
+    fn mono(&self, i: i64) -> f32 {
+        usize::try_from(i).ok().and_then(|i| self.frames.get(i)).map_or(0.0, |f| f[0] as f32 + f[1] as f32)
+    }
+
+    fn sample(&self, at: f64) -> [f32; 2] {
+        let i = at.floor() as i64;
+        let t = (at - i as f64) as f32;
+        let get = |i: i64| {
+            let f = usize::try_from(i).ok().and_then(|i| self.frames.get(i)).copied().unwrap_or_default();
+            f.map(|s| s as f32 / 32767.0)
+        };
+        hermite([get(i - 1), get(i), get(i + 1), get(i + 2)], t)
+    }
+}
+
+fn hermite([a, b, c, d]: [[f32; 2]; 4], t: f32) -> [f32; 2] {
+    std::array::from_fn(|i| {
+        let (a, b, c, d) = (a[i], b[i], c[i], d[i]);
+        b + 0.5 * t * (c - a + t * (2.0 * a - 5.0 * b + 4.0 * c - d + t * (3.0 * (b - c) + d - a)))
+    })
+}
+
+#[derive(Clone, Copy)]
+struct Drive {
+    speed: f64,
+    bend: f64,
+    reverse: bool,
+    hold: Option<f64>,
+    stop: u32,
+    slip: bool,
+    loop_start: f64,
+    loop_len: f64,
+    lock: bool,
+    pitch: f64,
+    playing: bool,
+}
+
+impl Default for Drive {
+    fn default() -> Self {
+        Self {
+            speed: 1.0,
+            bend: 0.0,
+            reverse: false,
+            hold: None,
+            stop: 0,
+            slip: false,
+            loop_start: 0.0,
+            loop_len: 0.0,
+            lock: false,
+            pitch: 1.0,
+            playing: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Grain {
+    at: f64,
+    t: usize,
+}
+
+struct Head {
+    reel: Arc<Reel>,
+    at: f64,
+    v: f64,
+    slip: Option<f64>,
+    fade: Option<(f64, f64, u32)>,
+    grains: [Grain; 2],
+    fresh: bool,
+    blend: f32,
+    motor: f64,
+    rest: Option<f64>,
+}
+
+impl Head {
+    fn new(reel: Arc<Reel>, at: f64) -> Self {
+        Self {
+            reel,
+            at,
+            v: 1.0,
+            slip: None,
+            fade: None,
+            grains: Default::default(),
+            fresh: true,
+            blend: 0.0,
+            motor: 0.0,
+            rest: None,
+        }
+    }
+
+    fn park(&mut self, moved: bool, silent: bool) {
+        match self.rest {
+            None if !moved && !silent => self.rest = Some(self.at),
+            Some(at) if moved || silent => self.jump(at),
+            _ => {}
+        }
+    }
+
+    fn jump(&mut self, to: f64) {
+        self.rest = None;
+        self.fade = Some((self.at, self.v, FADE));
+        self.at = to.clamp(0.0, self.reel.frames.len() as f64 - 1.0);
+        self.fresh = true;
+    }
+
+    fn align(&self, from: f64, other: f64) -> f64 {
+        let reel = &self.reel;
+        let reach = (reel.rate * 0.01) as i64;
+        let (from_i, other_i) = (from as i64, other as i64);
+        let score = |shift: i64| {
+            let (mut dot, mut energy) = (0.0f32, 1.0f32);
+            for k in (0..1024).step_by(4) {
+                let x = reel.mono(from_i + shift + k);
+                dot += x * reel.mono(other_i + k);
+                energy += x * x;
+            }
+            dot / energy.sqrt()
+        };
+        let best = |range: &mut dyn Iterator<Item = i64>| range.max_by(|a, b| score(*a).total_cmp(&score(*b))).unwrap_or(0);
+        let rough = best(&mut (-reach..=reach).step_by(8));
+        from + best(&mut (rough - 7..=rough + 7)) as f64
+    }
+
+    fn stretched(&mut self, tempo: f64, ratio: f64, step: f64, out_rate: f64) -> [f32; 2] {
+        let size = (out_rate * 0.04) as usize * 2;
+        let half = size / 2;
+        if self.fresh {
+            self.fresh = false;
+            self.grains = [Grain { at: self.at - half as f64 * ratio * step, t: half }, Grain { at: 0.0, t: size }];
+        }
+        for i in 0..2 {
+            if self.grains[i].t >= size {
+                let other = self.grains[1 - i];
+                let ideal = self.at + (tempo - ratio) * half as f64 * step;
+                let at = self.align(ideal, other.at + other.t as f64 * ratio * step);
+                self.grains[i] = Grain { at, t: 0 };
+            }
+        }
+        let mut out = [0.0; 2];
+        for g in &mut self.grains {
+            let w = 0.5 - 0.5 * (std::f32::consts::TAU * g.t as f32 / size as f32).cos();
+            let s = self.reel.sample(g.at + g.t as f64 * ratio * step);
+            out = [out[0] + s[0] * w, out[1] + s[1] * w];
+            g.t += 1;
+        }
+        out
+    }
+
+    fn next(&mut self, drive: &Drive, out_rate: f64) -> Option<[f32; 2]> {
+        let rate = self.reel.rate;
+        let step = rate / out_rate;
+        let last = self.reel.frames.len() as f64 - 1.0;
+        if self.at >= last && drive.hold.is_none() && !drive.reverse {
+            return None;
+        }
+        let tempo = drive.speed * (1.0 + drive.bend);
+        let mut free = drive.reverse;
+        if let Some(target) = drive.hold {
+            let want = ((target * rate - self.at) / (rate * 0.015)).clamp(-12.0, 12.0);
+            self.v += (want - self.v) * (600.0 / out_rate);
+            free = true;
+        } else if drive.stop > 0 {
+            self.motor += 1.0 / out_rate;
+            self.v = if drive.stop == Stop::Brake as u32 {
+                tempo * (1.0 - self.motor / 0.8).max(0.0)
+            } else {
+                -7.0 * (-self.motor / 0.28).exp()
+            };
+            free = true;
+        } else {
+            let want = if drive.reverse { -tempo } else { tempo };
+            self.v += (want - self.v) * (300.0 / out_rate);
+            free |= (self.v - want).abs() > 0.02;
+        }
+        if drive.stop == 0 {
+            self.motor = 0.0;
+        }
+
+        let looped = drive.loop_len > 0.0;
+        if drive.hold.is_some() || drive.reverse || looped {
+            if drive.slip {
+                let from = *self.slip.get_or_insert(self.at);
+                if drive.playing {
+                    self.slip = Some((from + tempo * step).min(last));
+                }
+            } else {
+                self.slip = None;
+            }
+        } else if let Some(to) = self.slip.take() {
+            self.jump(to);
+        }
+
+        let mut out = if self.blend < 1.0 { self.reel.sample(self.at) } else { [0.0; 2] };
+        let shaped = ((drive.lock && (drive.speed - 1.0).abs() > 1e-4) || (drive.pitch - 1.0).abs() > 1e-4) && !free;
+        self.blend = if shaped { (self.blend + 0.004).min(1.0) } else { (self.blend - 0.004).max(0.0) };
+        if self.blend > 0.0 {
+            let ratio = if drive.lock { drive.pitch } else { tempo * drive.pitch };
+            let wet = self.stretched(tempo, ratio, step, out_rate);
+            out = std::array::from_fn(|c| out[c] + (wet[c] - out[c]) * self.blend);
+        } else {
+            self.fresh = true;
+        }
+        if let Some((at, v, left)) = self.fade {
+            let old = self.reel.sample(at);
+            let k = left as f32 / FADE as f32;
+            out = std::array::from_fn(|c| out[c] + (old[c] - out[c]) * k);
+            self.fade = (left > 1).then_some((at + v * step, v, left - 1));
+        }
+
+        let before = self.at;
+        self.at = (self.at + self.v * step).clamp(0.0, last);
+        if looped {
+            let (start, len) = (drive.loop_start * rate, (drive.loop_len * rate).max(64.0));
+            if self.at >= start + len || (self.at >= last && start < last) {
+                let to = start + (self.at - start).rem_euclid(len);
+                self.jump(if to >= last { start } else { to });
+            } else if self.v < 0.0 && self.at < start && before >= start {
+                self.jump(self.at + len);
+            }
+        }
+        Some(out)
+    }
+}
 const NO_SEEK: u64 = u64::MAX;
 
 pub struct DeckShared {
@@ -36,6 +301,9 @@ pub struct DeckShared {
     pub seek_failed: AtomicBool,
     pub looping: AtomicBool,
     pub generation: AtomicU32,
+    pub ready: AtomicBool,
+    hold: AtomicU64,
+    stop: AtomicU32,
     pub meter: [AtomicU32; 2],
 }
 
@@ -51,9 +319,12 @@ impl DeckShared {
             seek_failed: AtomicBool::new(false),
             looping: AtomicBool::new(false),
             generation: AtomicU32::new(0),
+            ready: AtomicBool::new(false),
+            hold: AtomicU64::new(NO_HOLD),
+            stop: AtomicU32::new(0),
             meter: Default::default(),
         };
-        for (p, v) in [(Param::Trim, 1.0), (Param::Fader, 1.0), (Param::Cross, 1.0), (Param::Speed, 1.0), (Param::EchoTime, 0.375)] {
+        for (p, v) in [(Param::Trim, 1.0), (Param::Fader, 1.0), (Param::Cross, 1.0), (Param::Speed, 1.0), (Param::EchoTime, 0.375), (Param::Pitch, 1.0), (Param::FxPeriod, 0.5)] {
             shared.set(p, v);
         }
         Arc::new(shared)
@@ -71,6 +342,18 @@ impl DeckShared {
 
     pub fn request_seek(&self, secs: f32) {
         self.seek.store((secs.max(0.0) as f64 * 1e6) as u64, Ordering::Release);
+    }
+
+    pub fn hold(&self, at: Option<f64>) {
+        self.hold.store(at.map_or(NO_HOLD, |a| a.max(0.0).to_bits()), Ordering::Release);
+    }
+
+    pub fn stop(&self, how: Option<Stop>) {
+        self.stop.store(how.map_or(0, |h| h as u32), Ordering::Release);
+    }
+
+    pub fn stopping(&self) -> bool {
+        self.stop.load(Ordering::Acquire) != 0
     }
 
     pub fn cancel_seek(&self) {
@@ -94,6 +377,7 @@ pub struct Stream {
     tape: Vec<[f32; 2]>,
     replay: Option<usize>,
     gain: f32,
+    head: Option<Head>,
 }
 
 impl Stream {
@@ -112,6 +396,21 @@ impl Stream {
             tape: Vec::new(),
             replay: None,
             gain: 1.0,
+            head: None,
+        }
+    }
+
+    pub fn give(&mut self, reel: Arc<Reel>) {
+        let at = self.frame() as f64 - 3.0 + self.frac;
+        self.tape.clear();
+        self.replay = None;
+        self.head = Some(Head::new(reel, at.max(0.0)));
+    }
+
+    fn frame(&self) -> u64 {
+        match self.replay {
+            Some(i) => self.frames - self.tape.len() as u64 + i as u64,
+            None => self.frames,
         }
     }
 
@@ -120,15 +419,18 @@ impl Stream {
     }
 
     pub fn position(&self) -> f32 {
-        let rate = self.rate();
-        let at = match self.replay {
-            Some(i) => self.frames - self.tape.len() as u64 + i as u64,
-            None => self.frames,
-        };
-        (at.saturating_sub(2) as f64 / rate) as f32
+        match &self.head {
+            Some(h) => (h.rest.unwrap_or(h.at) / h.reel.rate) as f32,
+            None => (self.frame().saturating_sub(2) as f64 / self.rate()) as f32,
+        }
     }
 
     pub fn seek(&mut self, secs: f64) -> bool {
+        if let Some(h) = &mut self.head {
+            h.slip = None;
+            h.jump(secs * h.reel.rate);
+            return true;
+        }
         if self.src.try_seek(Duration::from_secs_f64(secs)).is_err() {
             return false;
         }
@@ -200,12 +502,9 @@ impl Stream {
             };
         }
         let t = self.frac as f32;
-        let [a, b, c, d] = self.history;
+        let out = hermite(self.history, t);
         self.frac += speed as f64 * self.rate() / out_rate;
-        Some(std::array::from_fn(|i| {
-            let (a, b, c, d) = (a[i], b[i], c[i], d[i]);
-            b + 0.5 * t * (c - a + t * (2.0 * a - 5.0 * b + 4.0 * c - d + t * (3.0 * (b - c) + d - a)))
-        }))
+        Some(out)
     }
 }
 
@@ -242,6 +541,79 @@ impl Line {
         self.push(x + y * 0.5);
         y - x
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Pass {
+    last: f32,
+    out: f32,
+}
+
+struct Effect {
+    amount: f32,
+    gate: f32,
+    delay: [Line; 2],
+    passes: [[Pass; 4]; 2],
+    held: [f32; 2],
+    count: f32,
+}
+
+impl Effect {
+    fn new(rate: f32) -> Self {
+        let line = || Line::new((rate * 0.012) as usize);
+        Self { amount: 0.0, gate: 1.0, delay: [line(), line()], passes: Default::default(), held: [0.0; 2], count: 0.0 }
+    }
+
+    fn run(&mut self, kind: u32, target: f32, phase: f32, rate: f32, frame: [f32; 2]) -> [f32; 2] {
+        self.amount += (target - self.amount) * 0.002;
+        let depth = self.amount;
+        let wave = 0.5 - 0.5 * (std::f32::consts::TAU * phase).cos();
+        let mut out = frame;
+        match kind {
+            1 => {
+                let at = rate * (0.0008 + 0.006 * wave);
+                for (c, x) in out.iter_mut().enumerate() {
+                    let n = at as usize;
+                    let late = lerp(self.delay[c].back(n), self.delay[c].back(n + 1), at.fract());
+                    self.delay[c].push(*x + late * 0.6 * depth);
+                    *x = (*x + late * depth) / (1.0 + 0.5 * depth);
+                }
+            }
+            2 => {
+                let w = std::f32::consts::PI * 250.0 * 16f32.powf(wave) / rate;
+                let k = (w.tan() - 1.0) / (w.tan() + 1.0);
+                for (c, x) in out.iter_mut().enumerate() {
+                    let wet = self.passes[c].iter_mut().fold(*x, |x, p| {
+                        p.out = k * x + p.last - k * p.out;
+                        p.last = x;
+                        p.out
+                    });
+                    *x = (*x + wet * depth) / (1.0 + 0.4 * depth);
+                }
+            }
+            3 => {
+                let open = if phase < 0.5 { 1.0 } else { 1.0 - depth };
+                self.gate += (open - self.gate) * (400.0 / rate);
+                out = out.map(|x| x * self.gate);
+            }
+            4 => {
+                self.count += 1.0;
+                if self.count >= 1.0 + depth * 14.0 * rate / 48000.0 {
+                    self.count = 0.0;
+                    let steps = 2f32.powf(15.0 - 11.0 * depth);
+                    self.held = out.map(|x| (x * steps).round() / steps);
+                }
+                let mix = (depth * 8.0).min(1.0);
+                out = std::array::from_fn(|c| out[c] + (self.held[c] - out[c]) * mix);
+            }
+            _ => {}
+        }
+        out
+    }
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
 }
 
 struct Reverb {
@@ -282,6 +654,10 @@ pub struct Strip {
     gain: [f32; 2],
     goal: [f32; 2],
     gate: f32,
+    drive: Drive,
+    effect: Effect,
+    listen: f32,
+    pub phones: [f32; 2],
 }
 
 impl Strip {
@@ -306,6 +682,19 @@ impl Strip {
             gain: [0.0; 2],
             goal: [0.0; 2],
             gate: 0.0,
+            drive: Drive::default(),
+            effect: Effect::new(r),
+            listen: 0.0,
+            phones: [0.0; 2],
+        }
+    }
+
+    pub fn give(&mut self, reel: Arc<Reel>, generation: u32) {
+        if let Some(stream) = &mut self.stream
+            && self.shared.generation.load(Ordering::Relaxed) == generation
+        {
+            stream.give(reel);
+            self.shared.ready.store(true, Ordering::Release);
         }
     }
 
@@ -324,6 +713,21 @@ impl Strip {
             let pan = get(Param::Pan);
             self.goal = [level * (1.0 - pan.max(0.0)), level * (1.0 + pan.min(0.0))];
         }
+        let get = |p| self.shared.get(p);
+        let hold = self.shared.hold.load(Ordering::Acquire);
+        self.drive = Drive {
+            speed: get(Param::Speed) as f64,
+            bend: get(Param::Bend) as f64,
+            reverse: get(Param::Reverse) > 0.5,
+            hold: (hold != NO_HOLD).then(|| f64::from_bits(hold)),
+            stop: self.shared.stop.load(Ordering::Acquire),
+            slip: get(Param::Slip) > 0.5,
+            loop_start: get(Param::LoopStart) as f64,
+            loop_len: get(Param::Loop) as f64,
+            lock: get(Param::KeyLock) > 0.5,
+            pitch: get(Param::Pitch) as f64,
+            playing: self.shared.playing.load(Ordering::Relaxed),
+        };
         let target = self.shared.get(Param::Filter);
         self.filter += (target - self.filter) * 0.08;
         self.filter_coef = (self.filter.abs() > 0.02).then(|| {
@@ -344,10 +748,20 @@ impl Strip {
                 if !stream.seek(seek as f64 / 1e6) {
                     self.shared.seek_failed.store(true, Ordering::Relaxed);
                 }
-                self.gate = 0.0;
+                if stream.head.is_none() {
+                    self.gate = 0.0;
+                }
             }
             self.shared.pos.store(stream.position().to_bits(), Ordering::Relaxed);
-            self.shared.looping.store(stream.replay.is_some(), Ordering::Relaxed);
+            let looping = stream.replay.is_some() || (stream.head.is_some() && self.drive.loop_len > 0.0);
+            self.shared.looping.store(looping, Ordering::Relaxed);
+            if let Some(h) = &stream.head
+                && self.drive.stop > 0
+                && h.motor > 1.0
+            {
+                self.shared.playing.store(false, Ordering::Relaxed);
+                self.shared.stop.store(0, Ordering::Release);
+            }
         }
         if seek != NO_SEEK {
             let _ = self.shared.seek.compare_exchange(seek, NO_SEEK, Ordering::AcqRel, Ordering::Relaxed);
@@ -363,6 +777,9 @@ impl Strip {
         self.shared.pos.store(0, Ordering::Relaxed);
         self.shared.ended.store(false, Ordering::Relaxed);
         self.shared.playing.store(play, Ordering::Relaxed);
+        self.shared.ready.store(false, Ordering::Release);
+        self.shared.stop(None);
+        self.shared.hold(None);
         self.shared.generation.store(generation, Ordering::Release);
         std::mem::replace(&mut self.stream, stream)
     }
@@ -373,18 +790,26 @@ impl Strip {
         }
         self.tick = (self.tick + 1) % 32;
         let playing = self.shared.playing.load(Ordering::Relaxed);
-        self.gate += ((playing as u8 as f32) - self.gate) * 0.004;
+        let moved = playing || self.drive.hold.is_some();
+        self.gate += ((moved as u8 as f32) - self.gate) * 0.004;
+        if let Some(h) = self.stream.as_mut().and_then(|s| s.head.as_mut()) {
+            h.park(moved, self.gate <= 0.001);
+        }
         let mut frame = [0.0; 2];
-        if (playing || self.gate > 0.001)
+        if (moved || self.gate > 0.001)
             && let Some(stream) = &mut self.stream
         {
             let (speed, length, rate) = (self.shared.get(Param::Speed), self.shared.get(Param::Loop), self.rate as f64);
-            let mut next = stream.next(speed, length, rate);
+            let mut next = match &mut stream.head {
+                Some(h) => h.next(&self.drive, rate),
+                None => stream.next(speed, length, rate),
+            };
             if next.is_none() && playing && self.shared.seek.load(Ordering::Acquire) == NO_SEEK {
                 if let Some((fresh, generation)) = self.queued.take() {
                     self.spent = Some(std::mem::replace(stream, fresh));
                     next = stream.next(speed, length, rate);
                     self.shared.pos.store(0, Ordering::Relaxed);
+                    self.shared.ready.store(false, Ordering::Release);
                     self.shared.generation.store(generation, Ordering::Release);
                 } else {
                     self.shared.playing.store(false, Ordering::Relaxed);
@@ -399,7 +824,14 @@ impl Strip {
         self.trim += (self.shared.get(Param::Trim) - self.trim) * 0.002;
         let (echo, reverb) = (self.shared.get(Param::Echo), self.shared.get(Param::Reverb));
         let delay = (self.shared.get(Param::EchoTime) * self.rate) as usize;
-        for (c, s) in frame.iter_mut().enumerate() {
+        let period = self.shared.get(Param::FxPeriod).max(0.01);
+        let at = self.stream.as_ref().map_or(0.0, |s| s.position()) - self.shared.get(Param::Grid);
+        let kind = self.shared.get(Param::FxKind) as u32;
+        let phase = (at / period).rem_euclid(1.0);
+        let amount = self.shared.get(Param::FxAmount);
+        self.listen += (self.shared.get(Param::Listen) - self.listen) * 0.002;
+        let mut dry = [0.0; 2];
+        for (c, s) in frame.iter().enumerate() {
             let mut x = (*s * self.trim) as f64;
             for (state, coef) in self.eq_state[c].iter_mut().zip(&self.eq) {
                 x = state.run(coef, x);
@@ -407,7 +839,12 @@ impl Strip {
             if let Some(coef) = &self.filter_coef {
                 x = self.filter_state[c].run(coef, x);
             }
-            let dry = x as f32;
+            dry[c] = x as f32;
+        }
+        let dry = self.effect.run(kind, amount, phase, self.rate, dry);
+        self.phones = dry.map(|s| s * self.listen);
+        for (c, s) in frame.iter_mut().enumerate() {
+            let dry = dry[c];
             let wet = self.echo[c].back(delay);
             self.echo[c].push(dry * echo * 0.8 + wet * 0.5);
             let space = self.reverb[c].run(dry * reverb);
@@ -419,8 +856,8 @@ impl Strip {
     }
 }
 
-pub fn crossfade(x: f32) -> [f32; 2] {
-    let side = |v: f32| (v.clamp(0.0, 1.0) * FRAC_PI_2).sin();
+pub fn crossfade(x: f32, sharp: bool) -> [f32; 2] {
+    let side = |v: f32| if sharp { (v * 8.0).clamp(0.0, 1.0) } else { (v.clamp(0.0, 1.0) * FRAC_PI_2).sin() };
     [side((1.0 - x) * 2.0), side(x * 2.0)]
 }
 
@@ -476,9 +913,12 @@ mod tests {
 
     #[test]
     fn crossfader_center_is_full_on_both_sides() {
-        assert_eq!(crossfade(0.0), [1.0, 0.0]);
-        assert!(crossfade(0.5).iter().all(|g| *g > 0.999));
-        assert!(crossfade(1.0)[0] < 1e-6);
+        for sharp in [false, true] {
+            assert_eq!(crossfade(0.0, sharp), [1.0, 0.0]);
+            assert!(crossfade(0.5, sharp).iter().all(|g| *g > 0.999));
+            assert!(crossfade(1.0, sharp)[0] < 1e-6);
+        }
+        assert!(crossfade(0.9, true)[0] > 0.999);
     }
 
     #[test]
@@ -497,5 +937,90 @@ mod tests {
         assert!(peak(0..out.len()) < 6.0, "{}", peak(0..out.len()));
         assert!(peak(52000..62000) > 0.01);
         assert!(peak(500000..out.len()) < 0.01);
+    }
+
+    fn tone(hz: f64, secs: f64) -> Head {
+        let rate = 48000.0;
+        let wave = |i: usize| ((i as f64 / rate * hz * std::f64::consts::TAU).sin() * 20000.0) as i16;
+        let frames = (0..(secs * rate) as usize).map(|i| [wave(i); 2]).collect();
+        Head::new(Arc::new(Reel { frames, rate }), 0.0)
+    }
+
+    fn pitch(out: &[f32]) -> f64 {
+        let ups = out.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+        ups as f64 / out.len() as f64 * 48000.0
+    }
+
+    fn turn(h: &mut Head, drive: &Drive, n: usize) -> Vec<f32> {
+        (0..n).map_while(|_| h.next(drive, 48000.0)).map(|f| f[0]).collect()
+    }
+
+    #[test]
+    fn a_reel_takes_over_without_a_gap() {
+        let mut s = ramp(4000, 48000);
+        for _ in 0..1000 {
+            s.next(1.0, 0.0, 48000.0);
+        }
+        let frames = (0..4000).map(|i| [i as i16; 2]).collect();
+        s.give(Arc::new(Reel { frames, rate: 48000.0 }));
+        let h = s.head.as_mut().unwrap();
+        let first = h.next(&Drive::default(), 48000.0).unwrap()[0] * 32767.0;
+        assert!((first - 1001.0).abs() < 0.1, "{first}");
+    }
+
+    #[test]
+    fn key_lock_keeps_the_pitch_and_key_shift_moves_it() {
+        for (lock, shift, want) in [(false, 1.0, 528.0), (true, 1.0, 440.0), (true, 1.5, 660.0)] {
+            let mut h = tone(440.0, 4.0);
+            let drive = Drive { speed: 1.2, lock, pitch: shift, ..Default::default() };
+            turn(&mut h, &drive, 9600);
+            let from = h.at;
+            let out = turn(&mut h, &drive, 48000);
+            assert!((pitch(&out) - want).abs() < 6.0, "{lock} {shift}: {}", pitch(&out));
+            assert!(((h.at - from) / 57600.0 - 1.0).abs() < 0.01);
+            assert!(out.iter().fold(0.0f32, |m, s| m.max(s.abs())) < 0.75);
+        }
+    }
+
+    #[test]
+    fn loops_repeat_and_slip_returns_to_where_the_track_would_be() {
+        let mut h = tone(100.0, 10.0);
+        turn(&mut h, &Drive::default(), 48000);
+        let looped = Drive { loop_start: 1.0, loop_len: 0.25, slip: true, ..Default::default() };
+        for _ in 0..96000 {
+            h.next(&looped, 48000.0);
+            assert!(h.at >= 47990.0 && h.at < 60001.0, "{}", h.at);
+        }
+        turn(&mut h, &Drive::default(), 480);
+        assert!((h.at / 48000.0 - 3.01).abs() < 0.01, "{}", h.at / 48000.0);
+    }
+
+    #[test]
+    fn the_platter_follows_the_hand_and_reverse_runs_back() {
+        let mut h = tone(100.0, 10.0);
+        turn(&mut h, &Drive::default(), 96000);
+        turn(&mut h, &Drive { hold: Some(1.5), ..Default::default() }, 24000);
+        assert!((h.at / 48000.0 - 1.5).abs() < 0.002, "{}", h.at / 48000.0);
+        turn(&mut h, &Drive { reverse: true, ..Default::default() }, 24000);
+        assert!((h.at / 48000.0 - 1.0).abs() < 0.02, "{}", h.at / 48000.0);
+        turn(&mut h, &Drive { stop: Stop::Brake as u32, ..Default::default() }, 48000);
+        assert!(h.v.abs() < 1e-6 && h.motor > 0.99);
+    }
+
+    #[test]
+    fn every_effect_stays_bounded_and_does_something() {
+        for kind in 0..=4 {
+            let mut fx = Effect::new(48000.0);
+            let (mut peak, mut change) = (0.0f32, 0.0f32);
+            for i in 0..96000 {
+                let x = (i as f32 * 0.03).sin() * 0.8;
+                let y = fx.run(kind, 1.0, (i as f32 / 24000.0).fract(), 48000.0, [x; 2])[0];
+                assert!(y.is_finite());
+                peak = peak.max(y.abs());
+                change = change.max((y - x).abs());
+            }
+            assert!(peak < 2.0, "{kind}: {peak}");
+            assert_eq!(change > 0.05, kind > 0, "{kind}: {change}");
+        }
     }
 }

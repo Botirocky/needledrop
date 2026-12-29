@@ -1,4 +1,4 @@
-use crate::deck::{DeckShared, Stream, Strip};
+use crate::deck::{DeckShared, Reel, Stop, Stream, Strip};
 use crate::dsp::{Master, Shared};
 use rodio::cpal::ErrorKind;
 use rodio::{ChannelCount, Decoder, DeviceSinkBuilder, MixerDeviceSink, SampleRate, Source};
@@ -23,6 +23,8 @@ pub struct Console {
     strips: [Strip; 2],
     master: Master,
     loads: Receiver<Load>,
+    reels: Receiver<(usize, Arc<Reel>, u32)>,
+    split: Arc<AtomicBool>,
     trash: Sender<Stream>,
     rate: SampleRate,
     right: Option<f32>,
@@ -49,6 +51,9 @@ impl Iterator for Console {
                     let _ = self.trash.send(stream);
                 }
             }
+            while let Ok((deck, reel, generation)) = self.reels.try_recv() {
+                self.strips[deck].give(reel, generation);
+            }
             for strip in &mut self.strips {
                 if let Some(old) = strip.spent.take() {
                     let _ = self.trash.send(old);
@@ -57,7 +62,11 @@ impl Iterator for Console {
         }
         self.tick = (self.tick + 1) % 64;
         let (a, b) = (self.strips[0].run(), self.strips[1].run());
-        let [l, r] = self.master.run([a[0] + b[0], a[1] + b[1]]);
+        let [mut l, mut r] = self.master.run([a[0] + b[0], a[1] + b[1]]);
+        if self.split.load(Ordering::Relaxed) {
+            r = (l + r) * 0.5;
+            l = (self.strips.iter().flat_map(|s| s.phones).sum::<f32>() * 0.35).clamp(-1.0, 1.0);
+        }
         self.right = Some(r);
         Some(l)
     }
@@ -90,6 +99,8 @@ pub struct Engine {
     _device: Option<MixerDeviceSink>,
     lost: Arc<AtomicBool>,
     loads: Sender<Load>,
+    reels: Sender<(usize, Arc<Reel>, u32)>,
+    pub split: Arc<AtomicBool>,
     trash: Receiver<Stream>,
     generation: [u32; 2],
     issued: [u32; 2],
@@ -124,11 +135,15 @@ impl Engine {
         let shared = Shared::new();
         let decks = [DeckShared::new(), DeckShared::new()];
         let (loads, load_rx) = channel();
+        let (reels, reel_rx) = channel();
+        let split = Arc::new(AtomicBool::new(false));
         let (trash_tx, trash) = channel();
         let console = Console {
             strips: decks.clone().map(|d| Strip::new(d, rate.get())),
             master: Master::new(shared.clone(), rate.get()),
             loads: load_rx,
+            reels: reel_rx,
+            split: split.clone(),
             trash: trash_tx,
             rate,
             right: None,
@@ -138,6 +153,8 @@ impl Engine {
             _device: None,
             lost: Default::default(),
             loads,
+            reels,
+            split,
             trash,
             generation: [0; 2],
             issued: [0; 2],
@@ -159,6 +176,29 @@ impl Engine {
         let (stream, duration) = Self::open(path, gain)?;
         self.swap(deck, Some(stream), autoplay);
         Ok(duration)
+    }
+
+    pub fn reel(&self, deck: usize, path: PathBuf, wake: impl FnOnce() + Send + 'static) {
+        let (reels, generation) = (self.reels.clone(), self.generation[deck]);
+        std::thread::spawn(move || {
+            let reel = File::open(path).ok().and_then(|f| Decoder::try_from(f).ok()).and_then(Reel::read);
+            if let Some(reel) = reel {
+                let _ = reels.send((deck, Arc::new(reel), generation));
+                wake();
+            }
+        });
+    }
+
+    pub fn scratchable(&self, deck: usize) -> bool {
+        self.ready(deck) && self.decks[deck].ready.load(Ordering::Acquire)
+    }
+
+    pub fn stop(&self, deck: usize, how: Stop) {
+        if self.scratchable(deck) {
+            self.decks[deck].stop(Some(how));
+        } else {
+            self.play(deck, false);
+        }
     }
 
     pub fn preload(&mut self, deck: usize, path: &Path, gain: f32) -> Result<u32, String> {
@@ -211,6 +251,7 @@ impl Engine {
         if on && self.finished(deck) {
             self.seek(deck, 0.0);
         }
+        self.decks[deck].stop(None);
         self.decks[deck].playing.store(on, Ordering::Relaxed);
     }
 

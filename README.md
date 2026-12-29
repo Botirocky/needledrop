@@ -47,9 +47,16 @@ curl -fsSL https://github.com/Botirocky/needledrop/releases/latest/download/inst
 
 ![Two decks playing in the mixer](docs/mixer.png)
 
-- Two decks with tempo detection, ±25% tempo, tempo matching, three cue points and loops from ½ to 16 beats
-- Channel strips with trim, three-band EQ, filter, echo, reverb, pan and fader
-- Crossfader, automatic mixing, VU meters, compressor, stereo width, and recording to WAV
+- Platters you can scratch, nudge, reverse, brake and spin back, with slip mode
+- Sync that locks tempo and beats, with scrolling waveforms on a beat grid
+- Key detection, key lock and key shift by semitones
+- Eight pads per deck for hot cues, loops from ¼ to 32 beats, loop rolls and beat jumps. Hot cues are remembered for each track
+- Channel strips with three-band EQ and kill buttons, filter, echo, reverb, pan and fader
+- Beat-synced flanger, phaser, gate and crusher
+- Headphone cueing through a DJ splitter cable
+- Crossfader with smooth and sharp curves, automatic mixing, VU meters, compressor, stereo width, and recording to WAV
+
+Tracks longer than 25 minutes play in the mixer, but cannot be scratched or reversed.
 
 Formats: MP3, FLAC, OGG Vorbis, WAV, M4A/AAC, AIFF.
 
@@ -74,8 +81,12 @@ In the mixer:
 | --- | --- |
 | ↑ ↓ | Volume |
 | M | Mix into the next track now |
-| 1, 2, 3 | Set a cue point, or jump to it |
+| 1 to 8 | Set a hot cue, or jump to it |
+| C | Cue: set, hold to listen, or go back |
+| S | Sync to the other deck |
 | L | Loop on, off |
+| K | Key lock on, off |
+| , . | Hold to nudge back, forward |
 
 ## Build from source
 

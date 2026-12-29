@@ -1,10 +1,10 @@
+use super::dj::{beats, DECK, EFFECTS, NAMES};
 use super::*;
 use crate::dsp::{curve_db, slider_from_gain, GAIN_MAX, GAIN_MIN};
 use crate::spectrum::{freq_to_x, x_to_freq, BARS};
 
-const NAMES: [&str; 2] = ["A", "B"];
-const STRIP: f32 = 196.0;
-const CENTER: f32 = 232.0;
+const STRIP: f32 = 236.0;
+const CENTER: f32 = 220.0;
 const CENTER_MAX: f32 = 420.0;
 const MASTER: f32 = 268.0;
 const CONSOLE: f32 = 304.0;
@@ -161,129 +161,33 @@ impl Needledrop {
         }
     }
 
-    fn deck_panel(&mut self, ui: &mut Ui, rect: Rect, d: usize) {
-        let ctx = ui.ctx().clone();
-        let p = ui.painter().clone();
-        let edge = if self.live == d { Stroke::new(1.0, MUTED) } else { hairline() };
-        p.rect(rect, 14.0, PANEL, edge, StrokeKind::Inside);
-        let inner = rect.shrink(GAP);
-        let art = Rect::from_min_size(inner.min, vec2(44.0, 44.0));
-        match self.cover(d) {
-            Some(cover) => {
-                egui::Image::new(&cover.texture).corner_radius(6.0).paint_at(ui, art);
-            }
-            None => record(&p, art),
-        }
-        let pos = self.decks[d].seeking.unwrap_or_else(|| self.position(d)).min(self.decks[d].duration);
-        let bpm = self.bpm(d).map_or("no BPM".into(), |b| format!("{:.1} BPM", b * self.decks[d].speed));
-        let deck = &self.decks[d];
-        let (time, tempo) = match &deck.track {
-            Some(_) => (format!("{} / {}", clock(pos), clock(deck.duration)), bpm),
-            None => (String::new(), String::new()),
-        };
-        let a = p.text(inner.right_top() + vec2(0.0, 12.0), Align2::RIGHT_CENTER, time, mono(13.0), TEXT);
-        let b = p.text(inner.right_top() + vec2(0.0, 32.0), Align2::RIGHT_CENTER, tempo, mono(12.0), MUTED);
-        let x = art.right() + 12.0;
-        let width = (a.left().min(b.left()) - 12.0 - x).max(20.0);
-        let (title, artist) = match &deck.track {
-            Some(t) => (t.title.as_str(), t.artist.as_str()),
-            None => ("Empty deck", "Drop music or pick from the playlist"),
-        };
-        for (text, font, color, y) in [(title, medium(18.0), TEXT, 12.0), (artist, body(13.0), SECOND, 33.0)] {
-            let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font, color);
-            job.wrap = egui::text::TextWrapping::truncate_at_width(width);
-            let g = p.layout_job(job);
-            p.galley(pos2(x, inner.top() + y - g.size().y / 2.0), g, color);
-        }
-
-        let wave = Rect::from_min_max(pos2(inner.left(), inner.top() + 52.0), pos2(inner.right(), inner.top() + 92.0));
-        let duration = deck.duration.max(0.1);
-        waveform(&p, wave, self.analysis(d).map_or(&[], |a| &a.wave), pos / duration);
-        for (i, at) in self.decks[d].cues.iter().enumerate().filter_map(|(i, c)| c.map(|c| (i, c))) {
-            let x = wave.left() + wave.width() * at / duration;
-            p.line_segment([pos2(x, wave.top()), pos2(x, wave.bottom())], Stroke::new(1.0, accent()));
-            p.text(pos2(x + 4.0, wave.top()), Align2::LEFT_TOP, i + 1, mono(10.0), accent());
-        }
-        let r = ui.interact(wave, Id::unique(("wave", d)), Sense::click_and_drag());
-        r.widget_info(|| WidgetInfo::slider(true, pos as f64, format!("Deck {} position", NAMES[d])));
-        if let Some(at) = r.interact_pointer_pos().filter(|_| r.dragged() || r.clicked()) {
-            let secs = ((at.x - wave.left()) / wave.width()).clamp(0.0, 1.0) * duration;
-            if r.dragged() { self.decks[d].seeking = Some(secs) } else { self.seek(d, secs) }
-        }
-        if r.drag_stopped()
-            && let Some(secs) = self.decks[d].seeking.take()
-        {
-            self.seek(d, secs);
-        }
-        if r.has_focus() {
-            ui.memory_mut(|m| {
-                m.set_focus_lock_filter(r.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() })
-            });
-            let steps = ui.input(|i| i.num_presses(Key::ArrowRight) as f32 - i.num_presses(Key::ArrowLeft) as f32);
-            if steps != 0.0 {
-                self.seek(d, pos + steps * 5.0);
-            }
-            p.rect_stroke(wave.expand(2.0), 4.0, Stroke::new(1.5, accent()), StrokeKind::Outside);
-        }
-        r.on_hover_cursor(CursorIcon::PointingHand);
-
-        let row = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 32.0), inner.max);
-        inside(ui, row, ("deck", d), |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                if play_button(ui, self.playing(d), NAMES[d]).clicked() {
-                    self.toggle(&ctx, d);
-                }
-                ui.add_space(4.0);
-                for slot in 0..3 {
-                    let set = self.decks[d].cues[slot].is_some();
-                    let hint = if set { "Jump to cue, right-click to clear" } else { "Set a cue point here" };
-                    let r = chip(ui, &(slot + 1).to_string(), 28.0, false, set, hint);
-                    if r.clicked() {
-                        self.cue(d, slot);
-                    }
-                    if r.secondary_clicked() {
-                        self.decks[d].cues[slot] = None;
-                    }
-                }
-                ui.add_space(4.0);
-                let deck = &mut self.decks[d];
-                if chip(ui, "Loop", 48.0, deck.looping, false, "Loop from here (L)").clicked() && deck.track.is_some() {
-                    deck.looping = !deck.looping;
-                }
-                let beats = LOOPS[deck.loop_beats];
-                let label = if beats < 1.0 { "½".into() } else { format!("{beats}") };
-                let r = chip(ui, &label, 28.0, false, false, "Loop length in beats");
-                if r.clicked() && !deck.looping {
-                    deck.loop_beats = (deck.loop_beats + 1) % LOOPS.len();
-                }
-                ui.add_space(4.0);
-                let roomy = ui.available_width() > 130.0;
-                let width = (ui.available_width() - if roomy { 52.0 } else { 0.0 }).clamp(40.0, 260.0);
-                let fader =
-                    Fader { label: "Tempo", min: 0.75, max: 1.25, rest: Some(1.0), step: 0.005, ticks: 11, width };
-                fader.show(ui, &mut deck.speed).on_hover_text("Tempo, double-click to reset");
-                if roomy {
-                    let (r, _) = ui.allocate_exact_size(vec2(44.0, 32.0), Sense::hover());
-                    let text = format!("{}%", signed((deck.speed - 1.0) * 100.0));
-                    ui.painter().text(r.right_center(), Align2::RIGHT_CENTER, text, mono(11.0), SECOND);
-                }
-            });
-        });
-    }
-
     fn strip(&mut self, ui: &mut Ui, rect: Rect, d: usize) {
         let name = ["Channel A", "Channel B"][d];
         let deck = &mut self.decks[d];
         ui.painter().rect(rect, 14.0, PANEL, hairline(), StrokeKind::Inside);
         let inner = rect.shrink(GAP);
         ui.painter().text(inner.min + vec2(4.0, 14.0), Align2::LEFT_CENTER, NAMES[d], medium(22.0), TEXT);
-        let mute = Rect::from_min_size(pos2(inner.left() + 56.0, inner.top()), vec2(56.0, 28.0));
-        inside(ui, mute, ("mute", d), |ui| {
-            if chip(ui, "Mute", 56.0, deck.mute, false, "Mute this channel").clicked() {
-                deck.mute = !deck.mute;
-            }
+        let head = Rect::from_min_size(pos2(inner.left() + 40.0, inner.top()), vec2(110.0, 32.0));
+        inside(ui, head, ("mute", d), |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if chip(ui, "Mute", 56.0, deck.mute, false, "Mute this channel").clicked() {
+                    deck.mute = !deck.mute;
+                }
+                if icon_button(ui, Icon::Headphones, "Listen to this channel in the headphones (needs Split cue)", deck.listen).clicked() {
+                    deck.listen = !deck.listen;
+                }
+            });
         });
+        let second = (inner.width() - 108.0).min(100.0);
+        for (i, name) in ["high", "mid", "low"].into_iter().enumerate() {
+            let at = inner.min + vec2(58.0, 40.0 + (i + 1) as f32 * 60.0 + 8.0);
+            let hint = format!("Cut the {name}s completely");
+            let r = pad(ui, Rect::from_min_size(at, vec2(second - 60.0, 28.0)), Id::unique(("kill", d, i)), "Kill", deck.kills[i], false, &hint);
+            if r.clicked() {
+                deck.kills[i] = !deck.kills[i];
+            }
+        }
         let knob = |label, min, max, show| Knob { label, name, min, max, rest: 0.0, show };
         let knobs: [(Knob, &mut f32); 8] = [
             (knob("Trim", -12.0, 12.0, show_db), &mut deck.trim),
@@ -296,7 +200,7 @@ impl Needledrop {
             (knob("Pan", -1.0, 1.0, show_pan), &mut deck.pan),
         ];
         for (i, (knob, value)) in knobs.into_iter().enumerate() {
-            let at = inner.min + vec2((i % 2) as f32 * 56.0, 40.0 + (i / 2) as f32 * 60.0);
+            let at = inner.min + vec2((i % 2) as f32 * second, 40.0 + (i / 2) as f32 * 60.0);
             knob.show(ui, Rect::from_min_size(at, vec2(56.0, 60.0)), value);
         }
         let right = inner.right();
@@ -333,7 +237,7 @@ impl Needledrop {
                 }
             });
         });
-        inside(ui, line(48.0, 32.0), "mix", |ui| {
+        inside(ui, line(42.0, 32.0), "mix", |ui| {
             ui.horizontal(|ui| {
                 let r = text_button(ui, None, "Mix now", self.mix.is_some());
                 if r.on_hover_text("Blend into the next track (M)").clicked() {
@@ -343,7 +247,7 @@ impl Needledrop {
                 switch(ui, &mut self.saved.automix, "Auto", "Blend into the next track before this one ends");
             });
         });
-        inside(ui, line(92.0, 32.0), "blend", |ui| {
+        inside(ui, line(80.0, 32.0), "blend", |ui| {
             ui.horizontal(|ui| {
                 let width = inner.width() - 48.0;
                 let fader =
@@ -354,28 +258,44 @@ impl Needledrop {
                 ui.painter().text(r.right_center(), Align2::RIGHT_CENTER, text, mono(13.0), TEXT);
             });
         });
-        let both = self.bpm(0).is_some() && self.bpm(1).is_some();
-        ui.painter().text(line(144.0, 32.0).left_center(), Align2::LEFT_CENTER, "Match tempo", body(14.0), SECOND);
-        let buttons = Rect::from_min_max(pos2(inner.right() - 84.0, inner.top() + 144.0), pos2(inner.right(), inner.top() + 176.0));
-        inside(ui, buttons, "tempo", |ui| {
-            ui.add_enabled_ui(both, |ui| {
+        for d in 0..2 {
+            inside(ui, line(120.0 + 38.0 * d as f32, 32.0), ("fx", d), |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    for d in 0..2 {
-                        let hint = format!("Set deck {} to the tempo of deck {}", NAMES[d], NAMES[1 - d]);
-                        if chip(ui, NAMES[d], 40.0, false, false, &hint).clicked() {
-                            self.match_tempo(d);
-                        }
+                    let deck = &mut self.decks[d];
+                    let (r, _) = ui.allocate_exact_size(vec2(16.0, 32.0), Sense::hover());
+                    ui.painter().text(r.left_center(), Align2::LEFT_CENTER, NAMES[d], medium(14.0), SECOND);
+                    let r = chip(ui, EFFECTS[deck.fx], 66.0, deck.fx > 0, false, "Effect, click for the next one");
+                    if r.clicked() {
+                        deck.fx = (deck.fx + 1) % EFFECTS.len();
                     }
+                    if r.secondary_clicked() {
+                        deck.fx = 0;
+                    }
+                    let r = chip(ui, &beats(PERIODS[deck.fx_beats]), 32.0, false, false, "Effect speed in beats, right-click to go back");
+                    if r.clicked() {
+                        deck.fx_beats = (deck.fx_beats + 1) % PERIODS.len();
+                    }
+                    if r.secondary_clicked() {
+                        deck.fx_beats = (deck.fx_beats + PERIODS.len() - 1) % PERIODS.len();
+                    }
+                    let label = ["Effect amount A", "Effect amount B"][d];
+                    let width = ui.available_width();
+                    let fader = Fader { label, min: 0.0, max: 1.0, rest: Some(0.5), step: 0.05, ticks: 0, width };
+                    fader.show(ui, &mut deck.fx_amount).on_hover_text("Effect amount");
                 });
             });
-        });
-        let gains = crossfade(self.cross);
-        let y = inner.bottom() - 72.0;
+        }
+        let gains = self.gains();
+        let y = inner.bottom() - 64.0;
         for (d, x, align) in [(0, inner.left() + 4.0, Align2::LEFT_CENTER), (1, inner.right() - 4.0, Align2::RIGHT_CENTER)] {
             ui.painter().text(pos2(x, y), align, NAMES[d], medium(18.0), mix(MUTED, TEXT, gains[d]));
         }
-        ui.painter().text(pos2(inner.center().x, y), Align2::CENTER_CENTER, "Crossfader", body(13.0), SECOND);
+        let at = Rect::from_center_size(pos2(inner.center().x, y), vec2(112.0, 24.0));
+        let text = if self.saved.sharp { "Sharp fade" } else { "Smooth fade" };
+        if pad(ui, at, Id::unique("fade"), text, false, false, "Crossfader curve: smooth for blending, sharp for cutting").clicked() {
+            self.saved.sharp = !self.saved.sharp;
+        }
         let fader = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 52.0), inner.max);
         if crossfader(ui, fader, &mut self.cross) {
             self.mix = None;
@@ -391,7 +311,7 @@ impl Needledrop {
             let w = ((inner.width() - 252.0) / 2.0).min((inner.height() - 44.0) * 1.43);
             vec2(w, w / 1.43)
         } else {
-            vec2(inner.width() - 112.0, 92.0)
+            vec2(inner.width() - 112.0, 82.0)
         };
         let step = if wide { vec2(meter.x + 8.0, 0.0) } else { vec2(0.0, meter.y + 8.0) };
         for (i, side) in ["Left", "Right"].into_iter().enumerate() {
@@ -405,7 +325,7 @@ impl Needledrop {
         ];
         let origin = inner.min + if wide { vec2(meter.x * 2.0 + 20.0, 0.0) } else { vec2(meter.x + 8.0, 4.0) };
         for (knob, i) in knobs {
-            let at = origin + if wide { vec2(64.0 * i as f32, 8.0) } else { vec2(0.0, 64.0 * i as f32) };
+            let at = origin + if wide { vec2(64.0 * i as f32, 8.0) } else { vec2(0.0, 58.0 * i as f32) };
             let value = [&mut self.saved.preamp, &mut self.saved.comp, &mut self.saved.width];
             let value = value.into_iter().nth(i).unwrap();
             if knob.show(ui, Rect::from_min_size(at, vec2(56.0, 60.0)), value)
@@ -419,11 +339,11 @@ impl Needledrop {
         let right = inner.right();
         let fader = Rect::from_min_max(pos2(right - 36.0, inner.top()), inner.max);
         channel_fader(ui, fader, "Master", &mut self.saved.volume);
-        let top = if wide { inner.top() + meter.y + 12.0 } else { inner.bottom() - 72.0 };
+        let top = if wide { inner.top() + meter.y + 12.0 } else { inner.bottom() - 98.0 };
         let area = Rect::from_min_max(pos2(inner.left(), top), pos2(right - 44.0, inner.bottom()));
         inside(ui, area, "master", |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 16.0;
+                ui.spacing_mut().item_spacing = vec2(16.0, 0.0);
                 if switch(ui, &mut self.saved.limiter, "Limiter", "Catches peaks so boosted bands do not distort").changed()
                     && let Some(e) = &self.engine
                 {
@@ -435,6 +355,7 @@ impl Needledrop {
                 if r.on_hover_text("Record the mix to a WAV file").clicked() {
                     self.toggle_recording(&ctx);
                 }
+                switch(ui, &mut self.split, "Split cue", "Headphone channels on the left, the mix on the right. Use a DJ splitter cable");
                 switch(ui, &mut self.bypass, "Original sound", "Compare with master processing off (B)");
             });
         });
@@ -443,19 +364,20 @@ impl Needledrop {
     fn console(&mut self, ui: &mut Ui) {
         let width = ui.available_width();
         let single = width >= 2.0 * STRIP + CENTER + MASTER + 3.0 * GAP;
+        let strip = ((width - CENTER - 2.0 * GAP) / 2.0).clamp(210.0, STRIP);
         let height = if single { CONSOLE } else { CONSOLE + GAP + 156.0 };
         let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
         let tail = if single { MASTER + GAP } else { 0.0 };
-        let center = (width - 2.0 * STRIP - 2.0 * GAP - tail).clamp(CENTER, if single { CENTER_MAX } else { f32::INFINITY });
+        let center = (width - 2.0 * strip - 2.0 * GAP - tail).clamp(CENTER, if single { CENTER_MAX } else { f32::INFINITY });
         let mut x = rect.left();
         let mut slot = |w: f32| {
             let r = Rect::from_min_size(pos2(x, rect.top()), vec2(w, CONSOLE));
             x += w + GAP;
             r
         };
-        let (a, mid, b) = (slot(STRIP), slot(center), slot(STRIP));
+        let (a, mid, b) = (slot(strip), slot(center), slot(strip));
         let master = if single {
-            slot((width - 2.0 * STRIP - center - 3.0 * GAP).max(MASTER))
+            slot((width - 2.0 * strip - center - 3.0 * GAP).max(MASTER))
         } else {
             Rect::from_min_max(pos2(rect.left(), rect.top() + CONSOLE + GAP), rect.max)
         };
@@ -582,16 +504,24 @@ impl Needledrop {
         let start = ui.cursor().top();
         let spare = ui.clip_rect().height() - self.content_height;
         ui.spacing_mut().item_spacing.y = GAP;
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 156.0), Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), DECK), Sense::hover());
         let w = (rect.width() - GAP) / 2.0;
         for d in 0..2 {
             let at = rect.min + vec2(d as f32 * (w + GAP), 0.0);
-            self.deck_panel(ui, Rect::from_min_size(at, vec2(w, 156.0)), d);
+            self.deck_panel(ui, Rect::from_min_size(at, vec2(w, DECK)), d);
         }
-        let eq = spare.max(196.0);
-        self.equalizer(ui, eq);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            for (curve, name) in [(false, "Waveforms"), (true, "Equalizer")] {
+                if text_button(ui, None, name, self.saved.curve_view == curve).clicked() {
+                    self.saved.curve_view = curve;
+                }
+            }
+            ui.add_space(8.0);
+            if !self.saved.curve_view {
+                switch(ui, &mut self.saved.quantize, "Quantize", "Cues and loops land on the beat");
+                return;
+            }
             for name in ["Zero", "Classical", "Club", "Dance", "Full Bass", "Pop", "Rock", "Soft", "Techno"] {
                 let params = equalizer::builtin(name);
                 if text_button(ui, None, if name == "Zero" { "Flat" } else { name }, self.curve() == params).clicked() {
@@ -599,6 +529,8 @@ impl Needledrop {
                 }
             }
         });
+        let eq = spare.max(if self.saved.curve_view { 196.0 } else { 140.0 });
+        if self.saved.curve_view { self.equalizer(ui, eq) } else { self.waves(ui, eq) }
         self.console(ui);
         if let Some(e) = &self.error {
             ui.label(RichText::new(e).font(body(14.0)).color(ERROR));

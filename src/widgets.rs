@@ -29,6 +29,7 @@ pub enum Icon {
     Volume,
     Refresh,
     Save,
+    Headphones,
 }
 
 pub fn paint_icon(p: &egui::Painter, c: Pos2, icon: Icon, color: Color32) {
@@ -112,6 +113,13 @@ pub fn paint_icon(p: &egui::Painter, c: Pos2, icon: Icon, color: Color32) {
                 p.line_segment([c + d * 5.4, c + d * 7.8], s);
             }
         }
+        Icon::Headphones => {
+            let arc = (0..=16).map(|i| c + Vec2::angled(std::f32::consts::PI * (1.0 + i as f32 / 16.0)) * 6.5).collect();
+            p.add(Shape::line(arc, s));
+            for x in [-6.5, 4.0] {
+                p.rect_filled(Rect::from_min_max(at(x - 0.5, 0.0), at(x + 3.0, 6.5)), 1.0, color);
+            }
+        }
         Icon::Plus => {
             line(&[(-5.5, 0.0), (5.5, 0.0)]);
             line(&[(0.0, -5.5), (0.0, 5.5)]);
@@ -146,7 +154,7 @@ pub fn paint_icon(p: &egui::Painter, c: Pos2, icon: Icon, color: Color32) {
     }
 }
 
-fn focus_ring(ui: &Ui, r: &Response, rect: Rect, radius: f32) {
+pub fn focus_ring(ui: &Ui, r: &Response, rect: Rect, radius: f32) {
     if r.has_focus() {
         ui.painter().rect_stroke(rect.expand(2.0), radius + 2.0, Stroke::new(1.5, accent()), StrokeKind::Outside);
     }
@@ -401,6 +409,18 @@ pub fn chip(ui: &mut Ui, label: &str, width: f32, on: bool, set: bool, hint: &st
     let color = if on { BG } else if set { accent() } else { mix(SECOND, TEXT, hot) };
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, body(14.0), color);
     focus_ring(ui, &r, rect, 8.0);
+    r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint)
+}
+
+pub fn pad(ui: &mut Ui, rect: Rect, id: egui::Id, label: &str, on: bool, set: bool, hint: &str) -> Response {
+    let r = ui.interact(rect, id, Sense::click());
+    r.widget_info(|| WidgetInfo::selected(Role::Button, true, on, format!("{label}. {hint}")));
+    let hot = ui.ctx().animate_bool(r.id, r.hovered());
+    let fill = if on { accent() } else { mix(RAISED, HOVER, hot) };
+    ui.painter().rect(rect, 6.0, fill, if set { Stroke::new(1.0, accent()) } else { hairline() }, StrokeKind::Inside);
+    let color = if on { BG } else if set { TEXT } else { mix(SECOND, TEXT, hot) };
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, body(13.0), color);
+    focus_ring(ui, &r, rect, 6.0);
     r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint)
 }
 

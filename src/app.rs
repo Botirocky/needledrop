@@ -1,4 +1,4 @@
-use crate::analysis::{analyze, Analysis};
+use crate::analysis::{analyze, Analysis, Grid, Tone};
 use crate::analyzer::{Analyzer, Kind, KINDS};
 use crate::audio::Engine;
 use crate::deck::{crossfade, Param};
@@ -22,15 +22,16 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod collection;
+mod dj;
 mod equalizer;
 mod mixer;
 mod player;
 mod table;
 
 use collection::Shelf;
+use dj::{Marks, Pads, LOOPS, PERIODS};
 use mixer::eq_db;
 
-const LOOPS: [f32; 6] = [0.5, 1.0, 2.0, 4.0, 8.0, 16.0];
 const PRELOAD: f32 = 8.0;
 
 #[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
@@ -80,6 +81,10 @@ struct Saved {
     repeat: Repeat,
     automix: bool,
     mix_secs: f32,
+    sharp: bool,
+    quantize: bool,
+    curve_view: bool,
+    marks: Vec<(PathBuf, Marks)>,
 }
 
 impl Default for Saved {
@@ -110,6 +115,10 @@ impl Default for Saved {
             repeat: Repeat::Off,
             automix: false,
             mix_secs: 8.0,
+            sharp: false,
+            quantize: true,
+            curve_view: false,
+            marks: Vec::new(),
         }
     }
 }
@@ -146,9 +155,35 @@ struct Deck {
     duration: f32,
     cover: Option<Cover>,
     lyrics: Lyrics,
-    cues: [Option<f32>; 3],
+    cues: [Option<f32>; 8],
+    home: f32,
+    preview: bool,
+    cue_held: bool,
     loop_beats: usize,
+    loop_from: f32,
     looping: bool,
+    roll: Option<f32>,
+    roll_from: f32,
+    pads: Pads,
+    grid: Option<Grid>,
+    taps: Vec<Instant>,
+    sync: bool,
+    lock: bool,
+    slip: bool,
+    reverse: bool,
+    pitch: i32,
+    bend: f32,
+    nudge: f32,
+    hold: Option<f64>,
+    gripped: bool,
+    dragged: bool,
+    shown: f32,
+    wound: bool,
+    fx: usize,
+    fx_amount: f32,
+    fx_beats: usize,
+    listen: bool,
+    kills: [bool; 3],
     cued: bool,
     seeking: Option<f32>,
     resume: f32,
@@ -174,9 +209,35 @@ impl Default for Deck {
             duration: 0.0,
             cover: None,
             lyrics: Lyrics::default(),
-            cues: [None; 3],
-            loop_beats: 3,
+            cues: [None; 8],
+            home: 0.0,
+            preview: false,
+            cue_held: false,
+            loop_beats: 4,
+            loop_from: 0.0,
             looping: false,
+            roll: None,
+            roll_from: 0.0,
+            pads: Pads::Cues,
+            grid: None,
+            taps: Vec::new(),
+            sync: false,
+            lock: false,
+            slip: false,
+            reverse: false,
+            pitch: 0,
+            bend: 0.0,
+            nudge: 0.0,
+            hold: None,
+            gripped: false,
+            dragged: false,
+            shown: 0.0,
+            wound: false,
+            fx: 0,
+            fx_amount: 0.5,
+            fx_beats: 2,
+            listen: false,
+            kills: [false; 3],
             cued: false,
             seeking: None,
             resume: 0.0,
@@ -240,6 +301,7 @@ pub struct Needledrop {
     analyzer: Analyzer,
     saved: Saved,
     bypass: bool,
+    split: bool,
     equalizer_open: bool,
     settings_open: bool,
     naming: Option<String>,
@@ -375,6 +437,7 @@ impl Needledrop {
             analyzer: Analyzer::default(),
             saved,
             bypass: false,
+            split: false,
             equalizer_open: false,
             settings_open: false,
             naming: None,
@@ -702,8 +765,18 @@ impl Needledrop {
         }
         deck.lyrics = Lyrics::default();
         deck.duration = track.seconds.unwrap_or(0.0);
-        deck.cues = [None; 3];
+        let marks = self.saved.marks.iter().find(|m| m.0 == track.path).map(|m| m.1.clone()).unwrap_or_default();
+        deck.cues = marks.cues;
+        deck.grid = marks.grid;
+        deck.home = 0.0;
+        deck.preview = false;
         deck.looping = false;
+        deck.roll = None;
+        deck.reverse = false;
+        deck.hold = None;
+        deck.taps.clear();
+        deck.shown = 0.0;
+        deck.wound = false;
         deck.seeking = None;
         deck.resume = 0.0;
         deck.speed = 1.0;
@@ -810,7 +883,11 @@ impl Needledrop {
         if let Some(e) = &self.engine
             && self.decks[d].track.is_some()
         {
-            e.seek(d, secs.clamp(0.0, (self.decks[d].duration - 0.2).max(0.0)));
+            let secs = secs.clamp(0.0, (self.decks[d].duration - 0.2).max(0.0));
+            e.seek(d, secs);
+            let from = self.decks[d].loop_from;
+            let len = self.beat(d) * LOOPS[self.decks[d].loop_beats];
+            self.decks[d].looping &= (from - 0.02..from + len).contains(&secs);
         }
     }
 
@@ -822,6 +899,10 @@ impl Needledrop {
             self.load(ctx, d, track, true);
             self.decks[d].resume = resume;
             self.seek(d, resume);
+            return;
+        }
+        if std::mem::take(&mut self.decks[d].preview) {
+            self.live = d;
             return;
         }
         if self.decks[d].track.is_none() {
@@ -837,7 +918,7 @@ impl Needledrop {
                 self.replan();
             }
             self.live = d;
-            if crossfade(self.cross)[d] < 0.99 {
+            if self.gains()[d] < 0.99 {
                 self.cross = 0.5;
             }
         }
@@ -871,6 +952,10 @@ impl Needledrop {
         self.mix = Some(Mix { to, t: 0.0 });
     }
 
+    fn gains(&self) -> [f32; 2] {
+        crossfade(self.cross, self.saved.sharp && self.mix.is_none())
+    }
+
     fn finish_mix(&mut self) {
         if self.saved.view == View::Player
             && let Some(mix) = self.mix.take()
@@ -889,7 +974,15 @@ impl Needledrop {
             if let Some(e) = &self.engine {
                 e.play(1 - self.live, false);
             }
-            self.decks[self.live].speed = 1.0;
+            for deck in &mut self.decks {
+                deck.speed = 1.0;
+                deck.looping = false;
+                deck.roll = None;
+                deck.hold = None;
+                deck.reverse = false;
+                deck.sync = false;
+                deck.preview = false;
+            }
         } else {
             self.cross = 0.5;
         }
@@ -903,28 +996,8 @@ impl Needledrop {
         }
     }
 
-    fn match_tempo(&mut self, d: usize) {
-        let (Some(own), Some(other)) = (self.bpm(d), self.bpm(1 - d)) else { return };
-        let mut ratio = other * self.decks[1 - d].speed / own;
-        while ratio > 1.4 {
-            ratio /= 2.0;
-        }
-        while ratio < 0.7 {
-            ratio *= 2.0;
-        }
-        if (0.75..=1.25).contains(&ratio) {
-            self.decks[d].speed = ratio;
-        } else {
-            self.error = Some("These tempos are too far apart to match".into());
-        }
-    }
-
     fn analysis(&self, d: usize) -> Option<&Arc<Analysis>> {
         self.analyses.get(&self.decks[d].track.as_ref()?.path)?.as_ref()
-    }
-
-    fn bpm(&self, d: usize) -> Option<f32> {
-        self.analysis(d)?.bpm
     }
 
     fn snapshot(&mut self, at: usize) {
@@ -1065,19 +1138,28 @@ impl Needledrop {
         let Some(e) = &self.engine else { return };
         e.shared.set_volume(self.saved.volume * self.saved.volume);
         e.shared.set_bypass_if_changed(self.bypass);
+        e.split.store(self.split && self.saved.view == View::Mixer, Ordering::Relaxed);
         let plain = Deck::default();
         let mixing = self.saved.view == View::Mixer;
-        let cross = if mixing || self.mix.is_some() { crossfade(self.cross) } else { [1.0; 2] };
+        let cross = if mixing || self.mix.is_some() { self.gains() } else { [1.0; 2] };
         for d in 0..2 {
             let own = &self.decks[d];
             let deck = if mixing { own } else { &plain };
-            let beat = 60.0 / self.bpm(d).unwrap_or(120.0);
+            let beat = self.beat(d);
+            let eq = |v: f32, killed: bool| if killed { -48.0 } else { eq_db(v) };
+            let (loop_start, loop_beats) = match deck.roll {
+                Some(size) => (own.roll_from, size),
+                None if own.looping => (own.loop_from, LOOPS[own.loop_beats]),
+                None => (0.0, 0.0),
+            };
+            let on = |v: bool| if v { 1.0 } else { 0.0 };
+            e.decks[d].hold(deck.hold);
             let mute = if deck.mute { 0.0 } else { 1.0 };
             for (param, value) in [
                 (Param::Trim, 10f32.powf(deck.trim / 20.0)),
-                (Param::High, eq_db(deck.high)),
-                (Param::Mid, eq_db(deck.mid)),
-                (Param::Low, eq_db(deck.low)),
+                (Param::High, eq(deck.high, deck.kills[0])),
+                (Param::Mid, eq(deck.mid, deck.kills[1])),
+                (Param::Low, eq(deck.low, deck.kills[2])),
                 (Param::Filter, deck.filter),
                 (Param::Echo, deck.echo),
                 (Param::Reverb, deck.reverb),
@@ -1086,8 +1168,19 @@ impl Needledrop {
                 (Param::Cross, cross[d]),
                 (Param::Speed, own.speed),
                 (Param::EchoTime, beat * 0.75 / own.speed),
-                (Param::Loop, if own.looping { beat * LOOPS[own.loop_beats] } else { 0.0 }),
-                (Param::ReplayGain, if self.saved.normalize { 1.0 } else { 0.0 }),
+                (Param::LoopStart, loop_start),
+                (Param::Loop, beat * loop_beats),
+                (Param::Reverse, on(deck.reverse)),
+                (Param::Slip, on(deck.slip || deck.roll.is_some())),
+                (Param::Bend, deck.bend),
+                (Param::KeyLock, on(deck.lock)),
+                (Param::Pitch, 2f32.powf(deck.pitch as f32 / 12.0)),
+                (Param::FxKind, deck.fx as f32),
+                (Param::FxAmount, if deck.fx == 0 { 0.0 } else { deck.fx_amount }),
+                (Param::FxPeriod, beat * PERIODS[deck.fx_beats]),
+                (Param::Grid, self.grid(d).map_or(0.0, |g| g.offset)),
+                (Param::Listen, on(deck.listen)),
+                (Param::ReplayGain, on(self.saved.normalize)),
             ] {
                 e.decks[d].set(param, value);
             }
@@ -1096,6 +1189,11 @@ impl Needledrop {
 
     fn advance(&mut self, ctx: &egui::Context, dt: f32) {
         self.follow(ctx);
+        for d in 0..2 {
+            self.wind(ctx, d);
+        }
+        self.settle_platters(dt);
+        self.follow_beat();
         let live = self.live;
         let finished = |app: &Self, d: usize| app.engine.as_ref().is_some_and(|e| e.finished(d));
         if let Some(mix) = &mut self.mix {
@@ -1115,7 +1213,7 @@ impl Needledrop {
                 self.live = 1 - live;
                 self.preload = None;
             } else {
-                if crossfade(self.cross)[live] < 0.99 {
+                if self.gains()[live] < 0.99 {
                     self.cross = 0.5;
                 }
                 if self.saved.repeat == Repeat::One || self.upcoming(true).is_some() {
@@ -1144,14 +1242,6 @@ impl Needledrop {
                 self.decks[d].resume = pos;
                 self.seek(d, pos);
             }
-        }
-    }
-
-    fn cue(&mut self, d: usize, slot: usize) {
-        match self.decks[d].cues[slot] {
-            Some(at) => self.seek(d, at),
-            None if self.decks[d].track.is_some() => self.decks[d].cues[slot] = Some(self.position(d)),
-            None => {}
         }
     }
 
@@ -1230,9 +1320,31 @@ impl Needledrop {
             self.start_mix(ctx, false);
         }
         if hit(Key::L) {
-            self.decks[live].looping = !self.decks[live].looping;
+            self.toggle_loop(live, self.decks[live].loop_beats);
         }
-        for (slot, key) in [Key::Num1, Key::Num2, Key::Num3].into_iter().enumerate() {
+        if hit(Key::S) {
+            self.toggle_sync(live);
+        }
+        if hit(Key::K) {
+            self.decks[live].lock = !self.decks[live].lock;
+        }
+        for (key, by) in [(Key::Comma, -0.04), (Key::Period, 0.04)] {
+            if ctx.input(|i| i.key_down(key)) {
+                self.decks[live].nudge = by;
+            }
+        }
+        let (down, up) = ctx.input(|i| {
+            let fresh = |e: &egui::Event| matches!(e, egui::Event::Key { key: Key::C, pressed: true, repeat: false, .. });
+            (i.events.iter().any(fresh), i.key_released(Key::C))
+        });
+        if down {
+            self.cue_down(live);
+        }
+        if up {
+            self.cue_up(live);
+        }
+        let digits = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8];
+        for (slot, key) in digits.into_iter().enumerate() {
             if hit(key) {
                 self.cue(live, slot);
             }
@@ -1268,7 +1380,7 @@ impl eframe::App for Needledrop {
                     self.error = Some("Cannot seek in this file".into());
                 }
             }
-            busy |= e.recording();
+            busy |= e.recording() || self.decks.iter().any(|d| d.hold.is_some());
         }
         let (live, at) = (self.live, self.position(self.live));
         let playing = self.playing(live);
@@ -1398,6 +1510,7 @@ mod tests {
     #[test]
     fn dragging_a_node_changes_only_that_band() {
         let (ctx, mut app, _console) = setup(View::Mixer);
+        app.saved.curve_view = true;
         drag(&ctx, &mut app, Id::unique(("band", 3usize)), vec2(0.0, -60.0));
         assert!(app.saved.bands[3] > 3.0, "{:?}", app.saved.bands);
         assert!(app.saved.bands.iter().enumerate().all(|(i, g)| i == 3 || *g == 0.0));
@@ -1562,5 +1675,115 @@ mod tests {
         assert_eq!(signed(-2.5), "−2.5");
         assert_eq!(signed(3.0), "+3.0");
         assert_eq!(clock(3725.0), "1:02:05");
+    }
+
+    fn clicks(dir: &Path, name: &str, bpm: f32, first: f32) -> Arc<Track> {
+        let rate = 8000u32;
+        let mut pcm = vec![0i16; rate as usize * 40];
+        let mut t = first;
+        while ((t + 0.05) * rate as f32) < pcm.len() as f32 {
+            for k in 0..320 {
+                let x = (k as f32 * 0.09).sin() * (-(k as f32) / 90.0).exp();
+                pcm[(t * rate as f32) as usize + k] = (x * 24000.0) as i16;
+            }
+            t += 60.0 / bpm;
+        }
+        let bytes = pcm.len() as u32 * 2;
+        let mut out = Vec::new();
+        out.extend(b"RIFF");
+        out.extend((36 + bytes).to_le_bytes());
+        out.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        out.extend(rate.to_le_bytes());
+        out.extend((rate * 2).to_le_bytes());
+        out.extend(b"\x02\0\x10\0data");
+        out.extend(bytes.to_le_bytes());
+        out.extend(pcm.iter().flat_map(|s| s.to_le_bytes()));
+        let path = dir.join(name);
+        std::fs::write(&path, out).unwrap();
+        Arc::new(Track::read(path))
+    }
+
+    fn two_decks(dir: &Path) -> (egui::Context, Needledrop, Console) {
+        let (ctx, mut app, mut console) = setup(View::Mixer);
+        let tracks = vec![clicks(dir, "a.wav", 120.0, 0.20), clicks(dir, "b.wav", 126.0, 0.33)];
+        app.insert(0, None, tracks);
+        for d in 0..2 {
+            let id = app.lists[0].entries[d].id;
+            assert!(app.open(&ctx, d, id, false));
+        }
+        for _ in 0..400 {
+            app.receive(&ctx);
+            run(&ctx, &mut app, &mut console, 0.05);
+            if (0..2).all(|d| app.scratchable(d) && app.grid(d).is_some()) {
+                return (ctx, app, console);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("decks never got ready");
+    }
+
+    #[test]
+    fn sync_locks_tempo_and_beats_and_follows_the_other_deck() {
+        let dir = folder("sync");
+        let (ctx, mut app, mut console) = two_decks(&dir);
+        assert!((app.bpm(0).unwrap() - 120.0).abs() < 0.3, "{:?}", app.grid(0));
+        assert!((app.bpm(1).unwrap() - 126.0).abs() < 0.3, "{:?}", app.grid(1));
+        app.toggle(&ctx, 0);
+        run(&ctx, &mut app, &mut console, 1.1);
+        app.toggle(&ctx, 1);
+        app.toggle_sync(1);
+        run(&ctx, &mut app, &mut console, 4.0);
+        let gap = |app: &Needledrop| {
+            let phase = |d: usize, first: f32, bpm: f32| (app.position(d) - first) * bpm / 60.0;
+            let gap = phase(0, 0.20, 120.0) - phase(1, 0.33, 126.0);
+            (gap - gap.round()).abs()
+        };
+        assert!(gap(&app) < 0.05, "{}", gap(&app));
+        app.decks[0].speed = 1.05;
+        run(&ctx, &mut app, &mut console, 4.0);
+        assert!((app.decks[1].speed - 1.0).abs() < 0.005 && gap(&app) < 0.05, "{} {}", app.decks[1].speed, gap(&app));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pads_cue_loop_roll_and_come_back_after_reloading() {
+        let dir = folder("pads");
+        let (ctx, mut app, mut console) = two_decks(&dir);
+        let near = |a: f32, b: f32| assert!((a - b).abs() < 0.06, "{a} is not {b}");
+        app.seek(0, 4.25);
+        run(&ctx, &mut app, &mut console, 0.05);
+        app.cue(0, 5);
+        near(app.decks[0].cues[5].unwrap(), 4.20);
+        app.cue_down(0);
+        near(app.decks[0].home, 4.20);
+        app.cue_up(0);
+        app.cue_down(0);
+        run(&ctx, &mut app, &mut console, 1.0);
+        near(app.position(0), 5.20);
+        app.cue_up(0);
+        run(&ctx, &mut app, &mut console, 0.2);
+        assert!(!app.playing(0));
+        near(app.position(0), 4.20);
+
+        app.toggle(&ctx, 0);
+        app.toggle_loop(0, 2);
+        run(&ctx, &mut app, &mut console, 3.1);
+        assert!(app.position(0) < 4.75);
+        app.toggle_loop(0, 2);
+        run(&ctx, &mut app, &mut console, 1.0);
+        let before = app.position(0);
+        assert!(before > 4.75);
+        app.decks[0].roll_from = before;
+        app.decks[0].roll = Some(0.25);
+        run(&ctx, &mut app, &mut console, 1.0);
+        assert!(app.position(0) < before + 0.2);
+        app.decks[0].roll = None;
+        run(&ctx, &mut app, &mut console, 0.1);
+        near(app.position(0), before + 1.1);
+
+        let id = app.lists[0].entries[0].id;
+        app.open(&ctx, 0, id, false);
+        near(app.decks[0].cues[5].unwrap(), 4.20);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
