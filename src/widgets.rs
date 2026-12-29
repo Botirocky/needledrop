@@ -380,17 +380,16 @@ pub fn record(p: &egui::Painter, rect: Rect) {
 }
 
 pub fn mark(p: &egui::Painter, rect: Rect) {
-    let c = pos2(rect.center().x, rect.bottom() - 4.0);
-    let r = rect.width() * 0.5;
-    let pts = (0..=20)
-        .map(|i| {
-            let a = -1.05 + 2.1 * i as f32 / 20.0;
-            c + vec2(a.sin(), -a.cos()) * r
-        })
-        .collect();
-    p.add(Shape::line(pts, Stroke::new(2.0, TEXT)));
-    p.line_segment([c, c + vec2(0.5f32.sin(), -0.5f32.cos()) * (r - 4.0)], Stroke::new(2.0, AMBER));
-    p.circle_filled(c, 2.5, AMBER);
+    let r = rect.height().min(rect.width()) * 0.42;
+    let c = rect.center() - vec2(r * 0.15, 0.0);
+    p.circle_stroke(c, r, Stroke::new(2.0, TEXT));
+    p.circle_filled(c, r * 0.34, AMBER);
+    let pivot = c + vec2(r * 1.15, -r * 0.95);
+    let elbow = c + vec2(r * 1.05, -r * 0.05);
+    let tip = c + vec2(r * 0.62, r * 0.42);
+    p.line_segment([elbow, tip], Stroke::new(5.0, BG));
+    p.add(Shape::line(vec![pivot, elbow, tip], Stroke::new(2.0, AMBER)));
+    p.circle_filled(pivot, 2.5, AMBER);
 }
 
 pub fn chip(ui: &mut Ui, label: &str, width: f32, on: bool, set: bool, hint: &str) -> Response {

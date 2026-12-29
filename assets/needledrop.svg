@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <clipPath id="tile"><rect x="8" y="8" width="240" height="240" rx="54"/></clipPath>
+  </defs>
+  <g clip-path="url(#tile)">
+    <rect x="8" y="8" width="240" height="240" fill="#e9a23b"/>
+    <circle cx="108" cy="148" r="104" fill="#1b1a18"/>
+    <g fill="none" stroke="#3a3733" stroke-width="4">
+      <circle cx="108" cy="148" r="86"/>
+      <circle cx="108" cy="148" r="70"/>
+      <circle cx="108" cy="148" r="54"/>
+    </g>
+    <circle cx="108" cy="148" r="33" fill="#efe4cd"/>
+    <circle cx="108" cy="148" r="7" fill="#1b1a18"/>
+    <path d="M210 48 L205 128 L178 166" fill="none" stroke="#efe4cd" stroke-width="13" stroke-linejoin="round"/>
+    <path d="M185 156 L166 183" stroke="#efe4cd" stroke-width="26"/>
+    <circle cx="210" cy="48" r="23" fill="#1b1a18"/>
+    <circle cx="210" cy="48" r="9" fill="#efe4cd"/>
+  </g>
+</svg>
