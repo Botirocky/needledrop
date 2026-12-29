@@ -8,7 +8,8 @@ ICONS="$SHARE/icons/hicolor/256x256/apps"
 
 refresh() {
     command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$SHARE/applications" >/dev/null 2>&1 || true
-    command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q "$SHARE/icons/hicolor" >/dev/null 2>&1 || true
+    touch "$SHARE/icons/hicolor" 2>/dev/null || true
+    [ ! -f "$SHARE/icons/hicolor/icon-theme.cache" ] || gtk-update-icon-cache -qtf "$SHARE/icons/hicolor" >/dev/null 2>&1 || true
 }
 
 if [ "${1:-}" = "--uninstall" ]; then
