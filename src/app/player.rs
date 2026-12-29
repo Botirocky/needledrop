@@ -20,7 +20,6 @@ impl Needledrop {
             .frame(Frame::new().fill(BG).inner_margin(Margin { left: 16, right: 16, top: 12, bottom: 0 }))
             .show(ui, |ui| self.playlists(ui));
         self.equalizer_window(&ctx);
-        self.settings_window(&ctx);
     }
 
     fn sidebar(&mut self, ui: &mut Ui) {
@@ -56,6 +55,7 @@ impl Needledrop {
     }
 
     fn now_playing(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
         let live = self.live;
         let Some(track) = self.decks[live].track.clone() else {
             ui.add_space(40.0);
@@ -99,7 +99,23 @@ impl Needledrop {
             }
             ui.add_space(4.0);
             ui.label(RichText::new(facts.join("  ")).font(mono(12.0)).color(MUTED));
-            ui.add_space(16.0);
+            ui.add_space(6.0);
+            let note = self.note(&track);
+            let (row, _) = ui.allocate_exact_size(vec2(120.0, 24.0), Sense::hover());
+            if let Some(stars) = stars(ui, row, Id::unique("playing stars"), note.stars, true) {
+                self.rate(&track.path, stars);
+            }
+            ui.add_space(12.0);
+            if self.decks[live].lyrics.lines.is_empty() {
+                let busy = self.fetching.is_some();
+                ui.add_enabled_ui(!busy, |ui| {
+                    let label = if busy { "Searching" } else { "Find lyrics online" };
+                    let r = text_button(ui, Some(Icon::Search), label, false);
+                    if r.on_hover_text("Sends the title, artist and album to lrclib.net").clicked() {
+                        self.fetch_lyrics(&ctx);
+                    }
+                });
+            }
             let lyrics = &self.decks[live].lyrics;
             let current = lyrics.lines.iter().rposition(|l| l.0.is_some_and(|t| t <= at + 0.2));
             let last = ui.data(|d| d.get_temp::<Option<usize>>(Id::unique("lyric line"))).flatten();
@@ -143,7 +159,7 @@ impl Needledrop {
             self.show_current();
             self.saved.tab = Tab::Playing;
         }
-        let right = Rect::from_min_max(pos2(rect.right() - (rect.width() * 0.28).clamp(260.0, 440.0), rect.top()), rect.max);
+        let right = Rect::from_min_max(pos2(rect.right() - (rect.width() * 0.28).clamp(300.0, 440.0), rect.top()), rect.max);
         let mid = Rect::from_min_max(pos2(art.right() + 16.0, rect.top()), pos2(right.left() - 24.0, rect.bottom()));
 
         let p = ui.painter().clone();
@@ -221,6 +237,10 @@ impl Needledrop {
                 if icon_button(ui, Icon::Mixer, "Two-deck mixer", false).clicked() {
                     self.show_view(View::Mixer);
                 }
+                self.sleep_button(ui);
+                if icon_button(ui, Icon::Expand, "Full screen (F11)", false).clicked() {
+                    self.set_stage(&ctx, true);
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let width = (ui.available_width() - 40.0).clamp(80.0, 180.0);
                     let old = self.saved.volume;
@@ -284,20 +304,17 @@ impl Needledrop {
         r.on_hover_cursor(CursorIcon::PointingHand);
     }
 
-    fn settings_window(&mut self, ctx: &egui::Context) {
+    pub fn settings_window(&mut self, ctx: &egui::Context) {
         if !self.settings_open {
             return;
         }
-        let frame = Frame::new().fill(PANEL).corner_radius(14.0).stroke(Stroke::new(1.0, HOVER)).inner_margin(20).shadow(
-            egui::Shadow { offset: [0, 12], blur: 36, spread: 0, color: Color32::from_black_alpha(130) },
-        );
         egui::Window::new("Settings")
             .id(Id::unique("settings window"))
             .title_bar(false)
             .resizable(false)
-            .default_pos(ctx.content_rect().center() - vec2(230.0, 240.0))
-            .fixed_size(vec2(460.0, 440.0))
-            .frame(frame)
+            .default_pos(ctx.content_rect().center() - vec2(230.0, 260.0))
+            .fixed_size(vec2(460.0, 480.0))
+            .frame(extras::sheet())
             .show(ctx, |ui| self.settings_panel(ui));
         if ctx.input(|i| i.key_pressed(Key::Escape)) && ctx.memory(|m| m.focused().is_none()) {
             self.settings_open = false;
@@ -315,7 +332,23 @@ impl Needledrop {
                 }
             });
         });
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (page, name) in ["General", "Sound devices", "MIDI controller"].into_iter().enumerate() {
+                if tab(ui, name, self.settings_page == page).clicked() {
+                    self.settings_page = page;
+                    if page > 0 {
+                        self.look_for_gear(&ctx);
+                    }
+                }
+            }
+        });
         ui.add_space(8.0);
+        match self.settings_page {
+            1 => return self.sound_settings(ui),
+            2 => return self.midi_settings(ui),
+            _ => {}
+        }
         ui.label(RichText::new("Music folders").font(medium(15.0)));
         let folders = self.saved.folders.clone().unwrap_or_default();
         for (i, folder) in folders.iter().enumerate() {

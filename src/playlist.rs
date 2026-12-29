@@ -1,3 +1,4 @@
+use crate::ledger::Note;
 use crate::library::{words, Track};
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -17,6 +18,10 @@ pub enum Column {
     Album,
     Genre,
     Year,
+    Rating,
+    Plays,
+    Tempo,
+    Key,
     Length,
 }
 
@@ -135,8 +140,9 @@ impl Playlist {
         self.insert(Some(at), moved);
     }
 
-    pub fn sort(&mut self, column: Column) {
-        let down = self.sorted == Some((column, false));
+    pub fn sort(&mut self, column: Column, notes: &dyn Fn(&Track) -> Note) {
+        let high_first = matches!(column, Column::Rating | Column::Plays);
+        let down = self.sorted.filter(|s| s.0 == column).map_or(high_first, |s| !s.1);
         self.entries.sort_by(|a, b| {
             let (a, b) = (&*a.track, &*b.track);
             let text = |x: &str, y: &str| {
@@ -149,6 +155,13 @@ impl Playlist {
                 Column::Album => text(&a.album, &b.album).then((a.disc, a.number).cmp(&(b.disc, b.number))),
                 Column::Genre => text(&a.genre, &b.genre),
                 Column::Year => a.year.cmp(&b.year),
+                Column::Rating => notes(a).stars.cmp(&notes(b).stars),
+                Column::Plays => notes(a).plays.cmp(&notes(b).plays),
+                Column::Tempo => notes(a).bpm.unwrap_or(999.0).total_cmp(&notes(b).bpm.unwrap_or(999.0)),
+                Column::Key => {
+                    let place = |t: &Track| notes(t).key.map_or((99, false), |k| (k.number(), !k.minor));
+                    place(a).cmp(&place(b))
+                }
                 Column::Length => a.seconds.unwrap_or(0.0).total_cmp(&b.seconds.unwrap_or(0.0)),
             };
             if down { order.reverse() } else { order }
@@ -200,9 +213,9 @@ mod tests {
     #[test]
     fn sorting_twice_reverses_and_ids_stay() {
         let mut p = list(&["b", "Á", "c"]);
-        p.sort(Column::Title);
+        p.sort(Column::Title, &|_| Note::default());
         assert_eq!(ids(&p), [1, 0, 2]);
-        p.sort(Column::Title);
+        p.sort(Column::Title, &|_| Note::default());
         assert_eq!(ids(&p), [2, 0, 1]);
     }
 

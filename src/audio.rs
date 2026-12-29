@@ -1,12 +1,14 @@
 use crate::deck::{DeckShared, Reel, Stop, Stream, Strip};
 use crate::dsp::{Master, Shared};
-use rodio::cpal::ErrorKind;
+use rodio::cpal::traits::{DeviceTrait, HostTrait};
+use rodio::cpal::{self, ErrorKind};
 use rodio::{ChannelCount, Decoder, DeviceSinkBuilder, MixerDeviceSink, SampleRate, Source};
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -19,12 +21,103 @@ struct Load {
     generation: u32,
 }
 
+pub const SLOTS: usize = 8;
+const CHUNK: usize = 64;
+type Chunk = [[f32; 2]; CHUNK];
+
+struct Voice {
+    reel: Arc<Reel>,
+    at: f64,
+    fade: f32,
+    stopping: bool,
+}
+
+pub struct Rack {
+    pub level: AtomicU32,
+    pub duck: AtomicBool,
+    pub blend: AtomicU32,
+    pub sounding: [AtomicBool; SLOTS],
+}
+
+struct Monitor {
+    chunks: Receiver<Chunk>,
+    queue: VecDeque<[f32; 2]>,
+    from: f64,
+    rate: SampleRate,
+    at: f64,
+    primed: bool,
+    right: Option<f32>,
+}
+
+impl Monitor {
+    fn frame(&mut self) -> [f32; 2] {
+        self.queue.extend(self.chunks.try_iter().flatten());
+        let target = self.from * 0.04;
+        if self.queue.len() as f64 > target * 4.0 {
+            let extra = self.queue.len() - target as usize;
+            self.queue.drain(..extra);
+        }
+        self.primed |= self.queue.len() as f64 >= target;
+        if !self.primed || self.queue.len() < 2 {
+            self.primed = false;
+            return [0.0; 2];
+        }
+        let (a, b, t) = (self.queue[0], self.queue[1], self.at as f32);
+        let drift = ((self.queue.len() as f64 - target) / target * 0.004).clamp(-0.004, 0.004);
+        self.at += self.from / self.rate.get() as f64 * (1.0 + drift);
+        while self.at >= 1.0 && !self.queue.is_empty() {
+            self.at -= 1.0;
+            self.queue.pop_front();
+        }
+        std::array::from_fn(|c| a[c] + (b[c] - a[c]) * t)
+    }
+}
+
+impl Iterator for Monitor {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        if let Some(r) = self.right.take() {
+            return Some(r);
+        }
+        let [l, r] = self.frame();
+        self.right = Some(r);
+        Some(l)
+    }
+}
+
+impl Source for Monitor {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> ChannelCount {
+        ChannelCount::new(2).unwrap()
+    }
+
+    fn sample_rate(&self) -> SampleRate {
+        self.rate
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
+}
+
 pub struct Console {
     strips: [Strip; 2],
     master: Master,
     loads: Receiver<Load>,
     reels: Receiver<(usize, Arc<Reel>, u32)>,
     split: Arc<AtomicBool>,
+    rack: Arc<Rack>,
+    shots: Receiver<(usize, Option<Arc<Reel>>)>,
+    voices: [Option<Voice>; SLOTS],
+    duck: f32,
+    monitors: Receiver<Option<SyncSender<Chunk>>>,
+    monitor: Option<SyncSender<Chunk>>,
+    chunk: Chunk,
+    filled: usize,
     trash: Sender<Stream>,
     rate: SampleRate,
     right: Option<f32>,
@@ -54,6 +147,16 @@ impl Iterator for Console {
             while let Ok((deck, reel, generation)) = self.reels.try_recv() {
                 self.strips[deck].give(reel, generation);
             }
+            while let Ok((slot, shot)) = self.shots.try_recv() {
+                match (shot, &mut self.voices[slot]) {
+                    (Some(reel), voice) => *voice = Some(Voice { reel, at: 0.0, fade: 1.0, stopping: false }),
+                    (None, Some(voice)) => voice.stopping = true,
+                    _ => {}
+                }
+            }
+            while let Ok(monitor) = self.monitors.try_recv() {
+                self.monitor = monitor;
+            }
             for strip in &mut self.strips {
                 if let Some(old) = strip.spent.take() {
                     let _ = self.trash.send(old);
@@ -62,13 +165,51 @@ impl Iterator for Console {
         }
         self.tick = (self.tick + 1) % 64;
         let (a, b) = (self.strips[0].run(), self.strips[1].run());
-        let [mut l, mut r] = self.master.run([a[0] + b[0], a[1] + b[1]]);
-        if self.split.load(Ordering::Relaxed) {
+        let goal = if self.rack.duck.load(Ordering::Relaxed) { 0.22 } else { 1.0 };
+        self.duck += (goal - self.duck) * 0.0004;
+        let shots = self.sample();
+        let [mut l, mut r] = self.master.run(std::array::from_fn(|c| (a[c] + b[c]) * self.duck + shots[c]));
+        if self.monitor.is_some() {
+            let blend = f32::from_bits(self.rack.blend.load(Ordering::Relaxed));
+            let main = [l, r];
+            self.chunk[self.filled] = std::array::from_fn(|c| {
+                let cue: f32 = self.strips.iter().map(|s| s.phones[c]).sum();
+                (cue * (1.0 - blend) * 0.7 + main[c] * blend).clamp(-1.0, 1.0)
+            });
+            self.filled = (self.filled + 1) % CHUNK;
+            if self.filled == 0
+                && let Some(out) = &self.monitor
+            {
+                let _ = out.try_send(self.chunk);
+            }
+        } else if self.split.load(Ordering::Relaxed) {
             r = (l + r) * 0.5;
             l = (self.strips.iter().flat_map(|s| s.phones).sum::<f32>() * 0.35).clamp(-1.0, 1.0);
         }
         self.right = Some(r);
         Some(l)
+    }
+}
+
+impl Console {
+    fn sample(&mut self) -> [f32; 2] {
+        let level = f32::from_bits(self.rack.level.load(Ordering::Relaxed));
+        let mut out = [0.0; 2];
+        for (slot, lamp) in self.voices.iter_mut().zip(&self.rack.sounding) {
+            let Some(voice) = slot else { continue };
+            let s = voice.reel.sample(voice.at);
+            out = std::array::from_fn(|c| out[c] + s[c] * voice.fade * level);
+            voice.at += voice.reel.step(self.rate.get() as f64);
+            if voice.stopping {
+                voice.fade -= 0.002;
+            }
+            let on = voice.fade > 0.0 && voice.at < voice.reel.len() as f64;
+            lamp.store(on, Ordering::Relaxed);
+            if !on {
+                *slot = None;
+            }
+        }
+        out
     }
 }
 
@@ -95,8 +236,70 @@ struct Recording {
     thread: JoinHandle<std::io::Result<()>>,
 }
 
+type Failed = Box<dyn FnMut(cpal::Error) + Send>;
+
+fn find(name: &str) -> Result<cpal::Device, String> {
+    let same = |d: &cpal::Device| d.description().is_ok_and(|t| t.name() == name);
+    let mut all = cpal::default_host().output_devices().map_err(|e| e.to_string())?;
+    all.find(same).ok_or(format!("{name} is not connected"))
+}
+
+fn standard() -> Option<cpal::Device> {
+    #[cfg(target_os = "linux")]
+    if let Ok(host) = cpal::host_from_id(cpal::HostId::Alsa) {
+        return host.default_output_device();
+    }
+    cpal::default_host().default_output_device()
+}
+
+pub fn outputs() -> Vec<String> {
+    let all = cpal::default_host().output_devices().into_iter().flatten();
+    let mut names: Vec<String> = all.filter_map(|d| Some(d.description().ok()?.name().to_string())).collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn speaker(name: Option<&str>, lost: &Arc<AtomicBool>) -> Result<MixerDeviceSink, String> {
+    let device = match name {
+        Some(name) => find(name)?,
+        None => standard().ok_or("nothing found")?,
+    };
+    let watch = |lost: Arc<AtomicBool>| -> Failed {
+        Box::new(move |e: cpal::Error| {
+            if matches!(e.kind(), ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated) {
+                lost.store(true, Ordering::Relaxed);
+            }
+        })
+    };
+    let build = || DeviceSinkBuilder::from_device(device.clone()).map(|b| b.with_error_callback(watch(lost.clone())));
+    let small = name.map(|_| build().and_then(|b| b.with_buffer_size(cpal::BufferSize::Fixed(1024)).open_stream()));
+    let mut sink = match small {
+        Some(Ok(sink)) => sink,
+        _ => build()
+            .and_then(|b| b.open_stream())
+            .or_else(|_| {
+                let flag = lost.clone();
+                let note = move |e: cpal::Error| {
+                    if matches!(e.kind(), ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated) {
+                        flag.store(true, Ordering::Relaxed);
+                    }
+                };
+                DeviceSinkBuilder::from_device(device.clone())?.with_error_callback(note).open_sink_or_fallback()
+            })
+            .map_err(|e| e.to_string())?,
+    };
+    sink.log_on_drop(false);
+    Ok(sink)
+}
+
 pub struct Engine {
     _device: Option<MixerDeviceSink>,
+    phones: Option<MixerDeviceSink>,
+    phones_lost: Arc<AtomicBool>,
+    monitors: Sender<Option<SyncSender<Chunk>>>,
+    shots: Sender<(usize, Option<Arc<Reel>>)>,
+    pub rack: Arc<Rack>,
     lost: Arc<AtomicBool>,
     loads: Sender<Load>,
     reels: Sender<(usize, Arc<Reel>, u32)>,
@@ -110,25 +313,45 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn new() -> Result<Self, String> {
+    pub fn new(output: Option<&str>) -> Result<Self, String> {
         let lost = Arc::new(AtomicBool::new(false));
-        let flag = lost.clone();
-        let mut device = DeviceSinkBuilder::from_default_device()
-            .and_then(|b| {
-                b.with_error_callback(move |e: rodio::cpal::Error| {
-                    if matches!(e.kind(), ErrorKind::DeviceNotAvailable | ErrorKind::StreamInvalidated) {
-                        flag.store(true, Ordering::Relaxed);
-                    }
-                })
-                .open_sink_or_fallback()
-            })
-            .map_err(|e| format!("No audio output, connect one and press play ({e})"))?;
-        device.log_on_drop(false);
+        let device = speaker(output, &lost).map_err(|e| format!("No audio output, connect one and press play ({e})"))?;
         let (mut engine, console) = Self::offline(device.config().sample_rate());
         device.mixer().add(console);
         engine._device = Some(device);
         engine.lost = lost;
         Ok(engine)
+    }
+
+    pub fn headphones(&mut self, name: Option<&str>) -> Result<(), String> {
+        let _ = self.monitors.send(None);
+        self.phones = None;
+        self.phones_lost.store(false, Ordering::Relaxed);
+        let Some(name) = name else { return Ok(()) };
+        let device = speaker(Some(name), &self.phones_lost).map_err(|e| format!("Cannot use the headphone output: {e}"))?;
+        let monitor = self.monitor(device.config().sample_rate());
+        device.mixer().add(monitor);
+        self.phones = Some(device);
+        Ok(())
+    }
+
+    fn monitor(&self, rate: SampleRate) -> Monitor {
+        let (tx, chunks) = sync_channel(256);
+        let _ = self.monitors.send(Some(tx));
+        let from = self.shared.rate.load(Ordering::Relaxed) as f64;
+        Monitor { chunks, queue: VecDeque::with_capacity(32768), from, rate, at: 0.0, primed: false, right: None }
+    }
+
+    pub fn phones_open(&self) -> bool {
+        self.phones.is_some()
+    }
+
+    pub fn phones_lost(&self) -> bool {
+        self.phones_lost.swap(false, Ordering::Relaxed)
+    }
+
+    pub fn shoot(&self, slot: usize, reel: Option<Arc<Reel>>) {
+        let _ = self.shots.send((slot, reel));
     }
 
     pub fn offline(rate: SampleRate) -> (Self, Console) {
@@ -138,12 +361,28 @@ impl Engine {
         let (reels, reel_rx) = channel();
         let split = Arc::new(AtomicBool::new(false));
         let (trash_tx, trash) = channel();
+        let (shots, shot_rx) = channel();
+        let (monitors, monitor_rx) = channel();
+        let rack = Arc::new(Rack {
+            level: AtomicU32::new(0.8f32.to_bits()),
+            duck: AtomicBool::new(false),
+            blend: AtomicU32::new(0),
+            sounding: Default::default(),
+        });
         let console = Console {
             strips: decks.clone().map(|d| Strip::new(d, rate.get())),
             master: Master::new(shared.clone(), rate.get()),
             loads: load_rx,
             reels: reel_rx,
             split: split.clone(),
+            rack: rack.clone(),
+            shots: shot_rx,
+            voices: Default::default(),
+            duck: 1.0,
+            monitors: monitor_rx,
+            monitor: None,
+            chunk: [[0.0; 2]; CHUNK],
+            filled: 0,
             trash: trash_tx,
             rate,
             right: None,
@@ -151,6 +390,11 @@ impl Engine {
         };
         let engine = Self {
             _device: None,
+            phones: None,
+            phones_lost: Default::default(),
+            monitors,
+            shots,
+            rack,
             lost: Default::default(),
             loads,
             reels,
@@ -391,6 +635,45 @@ mod tests {
         engine.cancel_preload(0);
         pull(48000);
         assert!(!engine.adopt(0, next) && engine.finished(0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn samples_ducking_and_headphones_are_separate_paths() {
+        let dir = std::env::temp_dir().join(format!("needledrop-rack-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.wav");
+        tone(&a, 500.0, 6.0);
+        let (mut engine, mut console) = Engine::offline(SampleRate::new(48000).unwrap());
+        engine.shared.set_volume(1.0);
+        engine.load(0, &a, 0.0, true).unwrap();
+        engine.decks[0].set(Param::Fader, 0.0);
+        engine.decks[0].set(Param::Listen, 1.0);
+        let mut phones = engine.monitor(SampleRate::new(44100).unwrap());
+        let mut heard = Vec::new();
+        let mut main = Vec::new();
+        for _ in 0..100 {
+            main.extend(console.by_ref().take(960));
+            heard.extend(phones.by_ref().take(882));
+        }
+        assert!(strength(&main[48000..], 500.0) < 0.001);
+        let tail = &heard[44100..];
+        let gaps = tail.chunks(200).filter(|c| c.iter().all(|s| s.abs() < 1e-3)).count();
+        assert!(gaps == 0 && tail.iter().any(|s| s.abs() > 0.18), "{gaps}");
+
+        engine.decks[0].set(Param::Fader, 1.0);
+        engine.rack.duck.store(true, Ordering::Relaxed);
+        let mut pull = |n: usize| console.by_ref().take(n * 2).collect::<Vec<f32>>();
+        pull(48000);
+        assert!((strength(&pull(9600), 500.0) - 0.3 * 0.22).abs() < 0.01);
+        let beep = (0..96000).map(|i| [(std::f32::consts::TAU * 2000.0 * i as f32 / 48000.0).sin() * 0.5; 2]).collect();
+        engine.shoot(3, Some(Arc::new(Reel::synth(beep, 48000))));
+        pull(960);
+        assert!((strength(&pull(9600), 2000.0) - 0.4).abs() < 0.02);
+        assert!(engine.rack.sounding[3].load(Ordering::Relaxed));
+        engine.shoot(3, None);
+        pull(4800);
+        assert!(!engine.rack.sounding[3].load(Ordering::Relaxed) && strength(&pull(9600), 2000.0) < 0.001);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

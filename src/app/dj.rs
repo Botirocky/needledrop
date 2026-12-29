@@ -4,10 +4,20 @@ use std::f32::consts::TAU;
 
 pub const NAMES: [&str; 2] = ["A", "B"];
 pub const DECK: f32 = 288.0;
-pub const LOOPS: [f32; 8] = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
+const LOOPS: [f32; 8] = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
 const ROLLS: [f32; 8] = [0.0625, 0.125, 0.25, 0.375, 0.5, 0.75, 1.0, 2.0];
 const JUMPS: [f32; 8] = [-16.0, -8.0, -4.0, -1.0, 1.0, 4.0, 8.0, 16.0];
-pub const EFFECTS: [&str; 5] = ["No FX", "Flanger", "Phaser", "Gate", "Crush"];
+pub const EFFECTS: [&str; 8] = ["No FX", "Flanger", "Phaser", "Gate", "Crush", "Tremolo", "Wah", "Robot"];
+const EDITS: [(&str, &str); 8] = [
+    ("In", "Start a loop here (I)"),
+    ("Out", "End the loop here (O)"),
+    ("½", "Halve the loop"),
+    ("×2", "Double the loop"),
+    ("‹", "Move the loop back by one beat"),
+    ("›", "Move the loop on by one beat"),
+    ("Exit", "Leave the loop"),
+    ("Again", "Jump back into the last loop"),
+];
 pub const PERIODS: [f32; 7] = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0];
 const TURN: f32 = 1.8;
 const SPAN: f32 = 8.0;
@@ -19,6 +29,7 @@ pub enum Pads {
     Loop,
     Roll,
     Jump,
+    Edit,
 }
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -140,17 +151,17 @@ impl Needledrop {
         }
     }
 
-    pub fn toggle_loop(&mut self, d: usize, size: usize) {
+    pub fn toggle_loop(&mut self, d: usize, size: f32) {
         if self.decks[d].track.is_none() {
             return;
         }
-        if self.decks[d].looping && self.decks[d].loop_beats == size {
+        if self.decks[d].looping && self.decks[d].loop_size == size {
             self.decks[d].looping = false;
         } else {
             if !self.decks[d].looping {
-                self.decks[d].loop_from = self.loop_start(d, LOOPS[size]);
+                self.decks[d].loop_from = self.loop_start(d, size);
             }
-            self.decks[d].loop_beats = size;
+            self.decks[d].loop_size = size;
             self.decks[d].looping = true;
         }
     }
@@ -160,11 +171,61 @@ impl Needledrop {
         self.grid(d).filter(|_| self.saved.quantize).map_or(pos, |g| g.floor(pos, size.min(1.0)))
     }
 
+    pub fn loop_in(&mut self, d: usize) {
+        if self.decks[d].track.is_some() {
+            self.decks[d].looping = false;
+            self.decks[d].loop_from = self.snapped(d, self.position(d));
+        }
+    }
+
+    pub fn loop_out(&mut self, d: usize) {
+        if self.decks[d].track.is_none() {
+            return;
+        }
+        let size = (self.position(d) - self.decks[d].loop_from) / self.beat(d);
+        let size = if self.saved.quantize && self.grid(d).is_some() { size.round().max(1.0) } else { size };
+        if size >= 1.0 / 32.0 {
+            self.decks[d].loop_size = size;
+            self.decks[d].looping = true;
+        }
+    }
+
+    fn edit_loop(&mut self, d: usize, what: usize) {
+        let beat = self.beat(d);
+        let deck = &mut self.decks[d];
+        match what {
+            0 => self.loop_in(d),
+            1 => self.loop_out(d),
+            2 => deck.loop_size = (deck.loop_size / 2.0).max(1.0 / 32.0),
+            3 => deck.loop_size = (deck.loop_size * 2.0).min(128.0),
+            4 | 5 => {
+                let by = if what == 4 { -beat } else { beat };
+                deck.loop_from = (deck.loop_from + by).clamp(0.0, (deck.duration - beat).max(0.0));
+            }
+            6 => deck.looping = false,
+            _ => {
+                let from = deck.loop_from;
+                deck.looping = true;
+                self.seek(d, from);
+            }
+        }
+    }
+
+    pub fn match_mix(&mut self) {
+        let Some(to) = self.mix.as_ref().filter(|m| !m.matched).map(|m| m.to) else { return };
+        if self.saved.beatmix && self.saved.view == View::Mixer && !self.decks[to].sync && self.ratio(to).is_some() {
+            self.decks[to].sync = true;
+            self.decks[1 - to].sync = false;
+            self.mix.as_mut().unwrap().matched = true;
+        }
+    }
+
     fn beat_jump(&mut self, d: usize, by: f32) {
         self.seek(d, self.position(d) + by * self.beat(d));
     }
 
     pub fn toggle_sync(&mut self, d: usize) {
+        self.decks[d].easing = false;
         if self.decks[d].sync {
             self.decks[d].sync = false;
         } else if self.bpm(d).is_none() || self.bpm(1 - d).is_none() {
@@ -326,10 +387,11 @@ impl Needledrop {
         let right = Rect::from_min_max(pos2(inner.left() + side + GAP, body_top), pos2(inner.right(), body_top + 140.0));
         self.transport(ui, Rect::from_min_size(right.min, vec2(right.width(), 32.0)), d);
 
-        let tabs = [(Pads::Cues, "Cues"), (Pads::Loop, "Loop"), (Pads::Roll, "Roll"), (Pads::Jump, "Jump")];
+        let tabs = [(Pads::Cues, "Cues"), (Pads::Loop, "Loop"), (Pads::Roll, "Roll"), (Pads::Jump, "Jump"), (Pads::Edit, "Edit")];
         let w = (right.width() - 12.0) / 4.0;
+        let t = (right.width() - 16.0) / 5.0;
         for (i, (which, name)) in tabs.into_iter().enumerate() {
-            let at = Rect::from_min_size(right.min + vec2((w + 4.0) * i as f32, 40.0), vec2(w, 24.0));
+            let at = Rect::from_min_size(right.min + vec2((t + 4.0) * i as f32, 40.0), vec2(t, 24.0));
             let r = ui.interact(at, Id::unique(("pads", d, name)), Sense::click());
             let on = self.decks[d].pads == which;
             r.widget_info(|| WidgetInfo::selected(Role::Button, true, on, format!("Deck {} {name} pads", NAMES[d])));
@@ -436,7 +498,7 @@ impl Needledrop {
         let x_of = |at: f32| wave.left() + wave.width() * (at / duration).min(1.0);
         if self.decks[d].looping {
             let from = self.decks[d].loop_from;
-            let to = from + self.beat(d) * LOOPS[self.decks[d].loop_beats];
+            let to = from + self.beat(d) * self.decks[d].loop_size;
             let area = Rect::from_x_y_ranges(x_of(from)..=x_of(to).max(x_of(from) + 2.0), wave.y_range());
             p.rect_filled(area, 0.0, accent().gamma_multiply(0.3));
         }
@@ -496,6 +558,7 @@ impl Needledrop {
                 fader.show(ui, &mut deck.speed).on_hover_text("Tempo, double-click to reset");
                 if deck.speed != before {
                     deck.sync = false;
+                    deck.easing = false;
                 }
                 if roomy {
                     let (r, _) = ui.allocate_exact_size(vec2(44.0, 32.0), Sense::hover());
@@ -515,10 +578,14 @@ impl Needledrop {
                 None => (format!("{}", i + 1), false, false, "Set a hot cue here"),
             },
             Pads::Loop => {
-                (beats(LOOPS[i]), deck.looping && deck.loop_beats == i, false, "Loop this many beats, press again to leave")
+                (beats(LOOPS[i]), deck.looping && deck.loop_size == LOOPS[i], false, "Loop this many beats, press again to leave")
             }
             Pads::Roll => {
                 (beats(ROLLS[i]), deck.roll == Some(ROLLS[i]), false, "Hold to repeat this many beats, then carry on in time")
+            }
+            Pads::Edit => {
+                let label = if i == 1 && deck.looping { format!("{}", (deck.loop_size * 100.0).round() / 100.0) } else { EDITS[i].0.into() };
+                (label, i == 1 && deck.looping, false, EDITS[i].1)
             }
             Pads::Jump => (format!("{:+}", JUMPS[i]).replace('-', "−"), false, false, "Jump this many beats"),
         };
@@ -535,9 +602,10 @@ impl Needledrop {
                     self.clear_cue(d, i);
                 }
             }
-            Pads::Loop if r.clicked() => self.toggle_loop(d, i),
+            Pads::Loop if r.clicked() => self.toggle_loop(d, LOOPS[i]),
             Pads::Roll if r.is_pointer_button_down_on() => *rolling = Some(ROLLS[i]),
             Pads::Jump if r.clicked() => self.beat_jump(d, JUMPS[i]),
+            Pads::Edit if r.clicked() => self.edit_loop(d, i),
             _ => {}
         }
     }
@@ -630,7 +698,7 @@ impl Needledrop {
         let deck = &self.decks[d];
         let region = match deck.roll {
             Some(size) => Some((deck.roll_from, size)),
-            None => deck.looping.then(|| (deck.loop_from, LOOPS[deck.loop_beats])),
+            None => deck.looping.then(|| (deck.loop_from, deck.loop_size)),
         };
         if let Some((from, size)) = region {
             let area = Rect::from_x_y_ranges(x_of(from)..=x_of(from + size * self.beat(d)), row.y_range());

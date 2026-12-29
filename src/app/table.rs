@@ -69,7 +69,7 @@ impl Needledrop {
                 self.pick(&ctx, true);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let width = (ui.available_width() - 80.0).clamp(100.0, 260.0);
+                let width = (ui.available_width() - 124.0).clamp(100.0, 260.0);
                 let list = &mut self.lists[self.active];
                 let old = list.filter.clone();
                 search(ui, Id::unique("playlist filter"), &mut list.filter, "Search playlist", width);
@@ -77,6 +77,7 @@ impl Needledrop {
                     list.touch();
                 }
                 let some = !list.entries.is_empty();
+                self.list_menu(ui);
                 if some && icon_button(ui, Icon::Trash, "Clear playlist", false).clicked() {
                     self.clear();
                 }
@@ -150,8 +151,10 @@ impl Needledrop {
         }
     }
 
-    fn columns(rect: Rect) -> Vec<(Column, &'static str, Rect, Align)> {
-        let wide = rect.width();
+    fn columns(&self, rect: Rect) -> Vec<(Column, &'static str, Rect, Align)> {
+        let shown = |i: usize, w: f32| if self.saved.columns[i] && rect.width() > 520.0 { w } else { 0.0 };
+        let extra = [shown(0, 88.0), shown(1, 56.0), shown(2, 56.0), shown(3, 52.0)];
+        let wide = rect.width() - extra.iter().sum::<f32>();
         let genre = if wide > 900.0 { 120.0 } else { 0.0 };
         let year = if wide > 760.0 { 56.0 } else { 0.0 };
         let rest = wide - 52.0 - genre - year - 72.0;
@@ -163,6 +166,10 @@ impl Needledrop {
             (Column::Album, "Album", rest * 0.32, Align::Min),
             (Column::Genre, "Genre", genre, Align::Min),
             (Column::Year, "Year", year, Align::Max),
+            (Column::Rating, "Rating", extra[0], Align::Min),
+            (Column::Plays, "Plays", extra[1], Align::Max),
+            (Column::Tempo, "BPM", extra[2], Align::Max),
+            (Column::Key, "Key", extra[3], Align::Max),
             (Column::Length, "Length", 72.0, Align::Max),
         ]
         .into_iter()
@@ -180,7 +187,7 @@ impl Needledrop {
         let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
         let sorted = self.lists[self.active].sorted;
         let mut sort = None;
-        for (column, name, cell, align) in Self::columns(head) {
+        for (column, name, cell, align) in self.columns(head) {
             let r = ui.interact(cell, Id::unique(("column", name)), Sense::click());
             r.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("Sort by {name}")));
             let active = sorted.filter(|s| s.0 == column);
@@ -199,14 +206,21 @@ impl Needledrop {
                 ui.painter().add(Shape::line(points, Stroke::new(1.5, accent())));
             }
             let hint = if column == Column::Order { "Sort by artist, album and track number".into() } else { format!("Sort by {}", name.to_lowercase()) };
-            if r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint).clicked() {
+            let r = r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(format!("{hint}. Right-click to choose columns"));
+            if r.clicked() {
                 sort = Some(column);
             }
+            r.context_menu(|ui| {
+                for (on, name) in self.saved.columns.iter_mut().zip(["Rating", "Plays", "BPM", "Key"]) {
+                    ui.checkbox(on, name);
+                }
+            });
         }
         ui.painter().hline(head.x_range(), head.bottom(), hairline());
         if let Some(column) = sort {
             self.snapshot(self.active);
-            self.lists[self.active].sort(column);
+            let ledger = &self.ledger;
+            self.lists[self.active].sort(column, &|t| ledger.get(&t.path));
             self.replan();
         }
 
@@ -274,8 +288,9 @@ impl Needledrop {
             p.rect_filled(rect, 4.0, PANEL);
         }
         let bright = if on { accent() } else { TEXT };
+        let note = self.note(t);
         let quiet = if on || picked { mix(SECOND, bright, 0.45) } else { SECOND };
-        for (column, _, cell, align) in Self::columns(rect) {
+        for (column, _, cell, align) in self.columns(rect) {
             match column {
                 Column::Order if on => {
                     let icon = if self.playing(self.live) { Icon::Play } else { Icon::Pause };
@@ -295,6 +310,21 @@ impl Needledrop {
                 Column::Genre => line(&p, cell, &t.genre, body(13.0), quiet, align),
                 Column::Year => {
                     line(&p, cell, &t.year.map(|y| y.to_string()).unwrap_or_default(), mono(12.0), quiet, align)
+                }
+                Column::Rating => {
+                    let over = ui.rect_contains_pointer(rect);
+                    if let Some(stars) = stars(ui, cell, Id::unique(("stars", id)), note.stars, over) {
+                        self.rate(&t.path, stars);
+                    }
+                }
+                Column::Plays if note.plays > 0 => line(&p, cell, &note.plays.to_string(), mono(12.0), quiet, align),
+                Column::Plays => {}
+                Column::Tempo => {
+                    line(&p, cell, &note.bpm.map(|b| format!("{b:.0}")).unwrap_or_default(), mono(12.0), quiet, align)
+                }
+                Column::Key => {
+                    let color = if self.facts(t).1 { accent() } else { quiet };
+                    line(&p, cell, &note.key.map(|k| k.code()).unwrap_or_default(), mono(12.0), color, align)
                 }
                 Column::Length => line(&p, cell, &t.seconds.map(clock).unwrap_or_default(), mono(12.0), quiet, align),
             }
@@ -321,6 +351,8 @@ impl Needledrop {
                 ("Play", Act::Play(id)),
                 (if queued { "Remove from queue" } else { "Add to queue" }, Act::Queue(!queued)),
                 ("Move to new playlist", Act::Split),
+                ("Find tracks that mix well", Act::Blend(entry.track.clone())),
+                ("Edit tags", Act::Tags),
                 ("Show in file manager", Act::Reveal(t.path.clone())),
                 ("Remove from playlist", Act::Remove),
             ] {
@@ -342,6 +374,12 @@ impl Needledrop {
                     self.queue.extend(picked);
                 }
                 self.replan();
+            }
+            Act::Blend(track) => self.blend_list(&track),
+            Act::Tags => {
+                let list = &self.lists[self.active];
+                let tracks = list.entries.iter().filter(|e| list.selected.contains(&e.id)).map(|e| e.track.clone()).collect();
+                self.edit_tags(tracks);
             }
             Act::Remove => self.remove(&picked.into_iter().collect()),
             Act::Split => {
@@ -456,5 +494,7 @@ enum Act {
     Queue(bool),
     Split,
     Reveal(PathBuf),
+    Blend(Arc<Track>),
+    Tags,
     Remove,
 }

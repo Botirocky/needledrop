@@ -1,5 +1,7 @@
 use eframe::egui::{Color32, ColorImage};
+use lofty::config::WriteOptions;
 use lofty::prelude::*;
+use lofty::tag::Tag;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -231,8 +233,116 @@ pub fn lyrics(path: &Path) -> Lyrics {
             let tag = file.primary_tag().or_else(|| file.first_tag())?;
             let text = tag.get_string(ItemKey::Lyrics).or_else(|| tag.get_string(ItemKey::UnsyncLyrics))?;
             Some(text.to_string())
-        });
+        })
+        .or_else(|| std::fs::read_to_string(stored_lyrics(path)?).ok());
     text.map(|t| parse_lyrics(&t)).unwrap_or_default()
+}
+
+pub fn stored_lyrics(path: &Path) -> Option<PathBuf> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    path.hash(&mut hash);
+    Some(eframe::storage_dir("needledrop")?.join("lyrics").join(format!("{:016x}.lrc", hash.finish())))
+}
+
+fn pick_lyrics(json: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let one = [&value];
+    let all: Vec<&serde_json::Value> = value.as_array().map_or(one.to_vec(), |a| a.iter().collect());
+    ["syncedLyrics", "plainLyrics"].iter().find_map(|field| {
+        all.iter().find_map(|v| v[*field].as_str().filter(|t| !t.trim().is_empty()).map(str::to_string))
+    })
+}
+
+pub fn find_lyrics(track: &Track) -> Result<Lyrics, String> {
+    let agent: ureq::Agent =
+        ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(15))).build().into();
+    let ask = |url: &str, query: &[(&str, &str)]| -> Result<Option<String>, String> {
+        let request = agent.get(url).header("User-Agent", "Needledrop music player").query_pairs(query.iter().copied());
+        match request.call() {
+            Ok(mut answer) => Ok(pick_lyrics(&answer.body_mut().read_to_string().map_err(|e| e.to_string())?)),
+            Err(ureq::Error::StatusCode(404)) => Ok(None),
+            Err(e) => Err(format!("Cannot reach the lyrics service: {e}")),
+        }
+    };
+    let seconds = track.seconds.unwrap_or(0.0).round().to_string();
+    let names = [("track_name", track.title.as_str()), ("artist_name", track.artist.as_str())];
+    let mut text = None;
+    if !track.artist.is_empty() && !track.album.is_empty() {
+        let exact = [names[0], names[1], ("album_name", &track.album), ("duration", &seconds)];
+        text = ask("https://lrclib.net/api/get", &exact)?;
+    }
+    if text.is_none() {
+        let named = if track.artist.is_empty() { &names[..1] } else { &names[..] };
+        text = ask("https://lrclib.net/api/search", named)?;
+    }
+    let text = text.ok_or("No lyrics found for this track")?;
+    if let Some(file) = stored_lyrics(&track.path) {
+        let _ = file.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::write(file, &text);
+    }
+    Ok(parse_lyrics(&text))
+}
+
+#[derive(Clone, Default)]
+pub struct Edit {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub album_artist: Option<String>,
+    pub genre: Option<String>,
+    pub year: Option<String>,
+    pub number: Option<String>,
+}
+
+pub fn write_tags(path: &Path, edit: &Edit) -> Result<Track, String> {
+    let real = path.canonicalize().map_err(|e| e.to_string())?;
+    let name = real.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let part = real.with_file_name(format!(".needledrop-{}-{name}", std::process::id()));
+    let work = || -> Result<(), String> {
+        std::fs::copy(&real, &part).map_err(|e| e.to_string())?;
+        let mut file = lofty::read_from_path(&part).map_err(|e| e.to_string())?;
+        if file.primary_tag().is_none() {
+            let kind = file.primary_tag_type();
+            let mut tag = Tag::new(kind);
+            if let Some(old) = file.first_tag() {
+                for item in old.items() {
+                    tag.insert(item.clone());
+                }
+                for picture in old.pictures() {
+                    tag.push_picture(picture.clone());
+                }
+            }
+            file.insert_tag(tag);
+        }
+        let tag = file.primary_tag_mut().ok_or("This file type cannot hold tags")?;
+        let mut keys = vec![
+            (ItemKey::TrackTitle, &edit.title),
+            (ItemKey::TrackArtist, &edit.artist),
+            (ItemKey::AlbumTitle, &edit.album),
+            (ItemKey::AlbumArtist, &edit.album_artist),
+            (ItemKey::Genre, &edit.genre),
+            (ItemKey::TrackNumber, &edit.number),
+        ];
+        keys.push((ItemKey::RecordingDate, &edit.year));
+        for (key, value) in keys {
+            let Some(value) = value.as_deref().map(str::trim) else { continue };
+            tag.remove_key(key);
+            if key == ItemKey::RecordingDate {
+                tag.remove_key(ItemKey::Year);
+            }
+            if !value.is_empty() && !tag.insert_text(key, value.into()) {
+                return Err("This file type cannot hold that tag".into());
+            }
+        }
+        file.save_to_path(&part, WriteOptions::default()).map_err(|e| e.to_string())?;
+        std::fs::rename(&part, &real).map_err(|e| e.to_string())
+    };
+    let done = work();
+    if done.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    done.map(|()| Track::read(path.to_path_buf())).map_err(|e| format!("Cannot save tags to {name}: {e}"))
 }
 
 fn stamp(text: &str) -> Option<f32> {
@@ -324,6 +434,10 @@ pub fn collect(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     out
 }
 
+pub fn sounds() -> Vec<&'static str> {
+    EXTENSIONS.to_vec()
+}
+
 pub fn extensions() -> Vec<&'static str> {
     EXTENSIONS.into_iter().chain(["m3u", "m3u8"]).collect()
 }
@@ -387,5 +501,14 @@ mod tests {
         let t = tint(&blue).unwrap();
         assert!(t.b() > t.r() && luminance(t) > 0.25, "{t:?}");
         assert!(tint(&ColorImage::filled([32, 32], Color32::from_gray(90))).is_none());
+    }
+
+    #[test]
+    fn lyrics_answers_prefer_timed_text() {
+        let both = r#"{"syncedLyrics":"[00:01.00]one","plainLyrics":"one"}"#;
+        assert_eq!(pick_lyrics(both).unwrap(), "[00:01.00]one");
+        let list = r#"[{"syncedLyrics":null,"plainLyrics":"a"},{"syncedLyrics":"[00:02.00]b"}]"#;
+        assert_eq!(pick_lyrics(list).unwrap(), "[00:02.00]b");
+        assert!(pick_lyrics("[]").is_none() && pick_lyrics(r#"{"instrumental":true}"#).is_none());
     }
 }

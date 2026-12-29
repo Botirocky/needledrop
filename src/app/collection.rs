@@ -1,6 +1,34 @@
 use super::*;
 use std::ops::Range;
 
+#[derive(Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum By {
+    #[default]
+    Artist,
+    Genre,
+    Year,
+    Folder,
+}
+
+impl By {
+    fn label(self, t: &Track) -> String {
+        let or = |text: &str, none: &str| if text.is_empty() { none.to_string() } else { text.to_string() };
+        match self {
+            By::Artist => t.group().into(),
+            By::Genre => or(&t.genre, "No genre"),
+            By::Year => t.year.map_or("No year".into(), |y| y.to_string()),
+            By::Folder => t.path.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        }
+    }
+
+    fn key(self, t: &Track) -> String {
+        match self {
+            By::Folder => t.path.parent().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default(),
+            _ => self.label(t).to_lowercase(),
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Row {
     Artist(Range<usize>),
@@ -14,6 +42,7 @@ pub struct Shelf {
     pub scanning: bool,
     pub scans: usize,
     pub thumbs: HashMap<String, Option<TextureHandle>>,
+    pub by: By,
     filter: String,
     opened: HashSet<String>,
     hits: Vec<Arc<Track>>,
@@ -71,9 +100,23 @@ impl Shelf {
     }
 
     pub fn fill(&mut self, mut tracks: Vec<Arc<Track>>) {
-        tracks.sort_by_cached_key(|t| (artist_key(t), t.album.to_lowercase(), t.disc, t.number, t.title.to_lowercase()));
+        let by = self.by;
+        tracks.sort_by_cached_key(|t| (by.key(t), artist_key(t), t.album.to_lowercase(), t.disc, t.number, t.title.to_lowercase()));
         self.tracks = tracks;
         self.stale = true;
+    }
+
+    pub fn group(&mut self, by: By) {
+        if self.by != by {
+            self.by = by;
+            self.opened.clear();
+            let tracks = std::mem::take(&mut self.tracks);
+            self.fill(tracks);
+        }
+    }
+
+    fn branch(&self, t: &Track) -> String {
+        format!("{}\n{}", self.by.key(t), album_key(t))
     }
 
     fn refresh(&mut self) {
@@ -85,20 +128,20 @@ impl Shelf {
         self.hits = self.tracks.iter().filter(|t| t.matches(&words)).cloned().collect();
         self.rows.clear();
         let all = !words.is_empty() && self.hits.len() < 300;
-        let run = |from: usize, end: usize, key: fn(&Track) -> String| {
+        let run = |from: usize, end: usize, key: &dyn Fn(&Track) -> String| {
             let first = key(&self.hits[from]);
             (from..end).find(|&i| key(&self.hits[i]) != first).unwrap_or(end)
         };
         let mut a = 0;
         while a < self.hits.len() {
-            let end = run(a, self.hits.len(), artist_key);
+            let end = run(a, self.hits.len(), &|t| self.by.key(t));
             self.rows.push(Row::Artist(a..end));
-            if all || self.opened.contains(&artist_key(&self.hits[a])) {
+            if all || self.opened.contains(&self.by.key(&self.hits[a])) {
                 let mut b = a;
                 while b < end {
-                    let stop = run(b, end, album_key);
+                    let stop = run(b, end, &|t| self.branch(t));
                     self.rows.push(Row::Album(b..stop));
-                    if all || self.opened.contains(&album_key(&self.hits[b])) {
+                    if all || self.opened.contains(&self.branch(&self.hits[b])) {
                         self.rows.extend((b..stop).map(Row::Song));
                     }
                     b = stop;
@@ -141,7 +184,16 @@ impl Needledrop {
         let width = ui.available_width();
         search(ui, Id::unique("collection filter"), &mut self.shelf.filter, "Search collection", width);
         self.shelf.stale |= old != self.shelf.filter;
-        ui.add_space(4.0);
+        let (row, _) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
+        for (i, (by, name)) in [(By::Artist, "Artist"), (By::Genre, "Genre"), (By::Year, "Year"), (By::Folder, "Folder")].into_iter().enumerate() {
+            let w = (width - 12.0) / 4.0;
+            let at = Rect::from_min_size(row.min + vec2((w + 4.0) * i as f32, 0.0), vec2(w, 26.0));
+            let hint = format!("Group by {}", name.to_lowercase());
+            if pad(ui, at, Id::unique(("group", i)), name, false, self.saved.by == by, &hint).clicked() {
+                self.saved.by = by;
+            }
+        }
+        self.shelf.group(self.saved.by);
         self.shelf.refresh();
         if self.shelf.rows.is_empty() {
             let (title, text) = if self.shelf.scanning {
@@ -195,8 +247,8 @@ impl Needledrop {
         let first = self.shelf.hits[range.start].clone();
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
         let key = match &row {
-            Row::Artist(_) => artist_key(&first),
-            Row::Album(_) => album_key(&first),
+            Row::Artist(_) => self.shelf.by.key(&first),
+            Row::Album(_) => self.shelf.branch(&first),
             Row::Song(_) => first.path.to_string_lossy().into_owned(),
         };
         let r = ui.interact(rect, Id::unique(("shelf", &key)), Sense::click_and_drag());
@@ -240,8 +292,9 @@ impl Needledrop {
                     p.galley(pos2(right - w, rect.center().y - n.size().y / 2.0), n, MUTED);
                     right -= w + 8.0;
                 }
-                line(&p, area(left, right), first.group(), medium(15.0), TEXT, Align::Min);
-                first.group().to_string()
+                let name = self.shelf.by.label(&first);
+                line(&p, area(left, right), &name, medium(15.0), TEXT, Align::Min);
+                name
             }
             Row::Album(_) => {
                 let art = Rect::from_center_size(pos2(left + 18.0, rect.center().y), vec2(36.0, 36.0));
@@ -253,7 +306,8 @@ impl Needledrop {
                 }
                 let name = if first.album.is_empty() { "No album" } else { &first.album };
                 let songs = count(range.len());
-                let under = first.year.map_or(songs.clone(), |y| format!("{y}, {songs}"));
+                let lead = if self.shelf.by == By::Artist { first.year.map(|y| y.to_string()) } else { Some(first.group().to_string()) };
+                let under = lead.map_or(songs.clone(), |l| format!("{l}, {songs}"));
                 two(left + 46.0, right, name, &under);
                 name.to_string()
             }
@@ -333,7 +387,7 @@ impl Needledrop {
             Act::Fresh(range) => {
                 let name = match &self.shelf.hits[range.start] {
                     t if range.len() == 1 => t.title.clone(),
-                    t if t.album.is_empty() || album_key(t) != album_key(&self.shelf.hits[range.end - 1]) => t.group().into(),
+                    t if t.album.is_empty() || self.shelf.branch(t) != self.shelf.branch(&self.shelf.hits[range.end - 1]) => self.shelf.by.label(t),
                     t => t.album.clone(),
                 };
                 let at = self.new_list();

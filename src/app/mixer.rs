@@ -39,23 +39,30 @@ impl Needledrop {
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
             mark(ui.painter(), rect);
-            ui.label(RichText::new("Needledrop").font(medium(22.0)));
+            if ui.available_width() > 210.0 {
+                ui.label(RichText::new("Needledrop").font(medium(22.0)));
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if icon_button(ui, Icon::Library, "Back to the player", false).clicked() {
                     self.show_view(View::Player);
+                }
+                if icon_button(ui, Icon::Gear, "Settings", self.settings_open).clicked() {
+                    self.settings_open = !self.settings_open;
                 }
             });
         });
         ui.add_space(16.0);
         ui.horizontal(|ui| {
-            if text_button(ui, Some(Icon::File), "Files", false).clicked() {
+            let roomy = ui.available_width() > 240.0;
+            if text_button(ui, roomy.then_some(Icon::File), "Files", false).clicked() {
                 self.pick(ui.ctx(), false);
             }
-            if text_button(ui, Some(Icon::Folder), "Folder", false).clicked() {
+            if text_button(ui, roomy.then_some(Icon::Folder), "Folder", false).clicked() {
                 self.pick(ui.ctx(), true);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let some = !self.lists[self.active].entries.is_empty();
+                self.list_menu(ui);
                 if some && icon_button(ui, Icon::Trash, "Clear playlist", false).clicked() {
                     self.clear();
                 }
@@ -74,7 +81,7 @@ impl Needledrop {
                 ui.label(RichText::new(text).font(body(13.0)).color(MUTED));
             });
         });
-        let (mut open, mut remove, mut cue) = (None, None, None);
+        let (mut open, mut remove, mut cue, mut blend) = (None, None, None, None);
         let list = &self.lists[self.active];
         ui.spacing_mut().item_spacing.y = 4.0;
         ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 48.0, list.entries.len(), |ui, range| {
@@ -112,7 +119,12 @@ impl Needledrop {
                     }
                 } else {
                     let time = t.seconds.map(clock).unwrap_or_default();
-                    edge = p.text(pos2(edge, rect.center().y), Align2::RIGHT_CENTER, time, mono(12.0), MUTED).left();
+                    let (code, fits) = self.facts(t);
+                    let y = if code.is_empty() { rect.center().y } else { rect.top() + 16.0 };
+                    let a = p.text(pos2(edge, y), Align2::RIGHT_CENTER, time, mono(12.0), MUTED).left();
+                    let color = if fits { accent() } else { MUTED };
+                    let b = p.text(pos2(edge, rect.top() + 34.0), Align2::RIGHT_CENTER, code, mono(11.0), color).left();
+                    edge = a.min(b);
                 }
                 for (k, d) in on.iter().enumerate() {
                     let y = rect.center().y + (k as f32 - (on.len() - 1) as f32 / 2.0) * 16.0;
@@ -136,6 +148,10 @@ impl Needledrop {
                     open = Some(i);
                 }
                 r.on_hover_cursor(CursorIcon::PointingHand).context_menu(|ui| {
+                    if ui.button("Find tracks that mix well").clicked() {
+                        blend = Some(t.clone());
+                        ui.close();
+                    }
                     if ui.button("Remove from playlist").clicked() {
                         remove = Some(i);
                         ui.close();
@@ -159,6 +175,9 @@ impl Needledrop {
         if let Some(i) = remove {
             self.remove(&HashSet::from([i]));
         }
+        if let Some(track) = blend {
+            self.blend_list(&track);
+        }
     }
 
     fn strip(&mut self, ui: &mut Ui, rect: Rect, d: usize) {
@@ -174,7 +193,7 @@ impl Needledrop {
                 if chip(ui, "Mute", 56.0, deck.mute, false, "Mute this channel").clicked() {
                     deck.mute = !deck.mute;
                 }
-                if icon_button(ui, Icon::Headphones, "Listen to this channel in the headphones (needs Split cue)", deck.listen).clicked() {
+                if icon_button(ui, Icon::Headphones, "Listen to this channel in the headphones (needs Split cue, or a headphone output in Settings)", deck.listen).clicked() {
                     deck.listen = !deck.listen;
                 }
             });
@@ -187,6 +206,11 @@ impl Needledrop {
             if r.clicked() {
                 deck.kills[i] = !deck.kills[i];
             }
+        }
+        let at = inner.min + vec2(58.0, 48.0);
+        let hint = "Take out the vocals. Works on stereo recordings with the singer in the middle";
+        if pad(ui, Rect::from_min_size(at, vec2(second - 60.0, 28.0)), Id::unique(("vocal", d)), "Vox", deck.vocal, false, hint).clicked() {
+            deck.vocal = !deck.vocal;
         }
         let knob = |label, min, max, show| Knob { label, name, min, max, rest: 0.0, show };
         let knobs: [(Knob, &mut f32); 8] = [
@@ -355,7 +379,19 @@ impl Needledrop {
                 if r.on_hover_text("Record the mix to a WAV file").clicked() {
                     self.toggle_recording(&ctx);
                 }
-                switch(ui, &mut self.split, "Split cue", "Headphone channels on the left, the mix on the right. Use a DJ splitter cable");
+                if self.engine.as_ref().is_some_and(|e| e.phones_open()) {
+                    ui.allocate_ui_with_layout(vec2(100.0, 32.0), Layout::left_to_right(Align::Center), |ui| {
+                        ui.set_max_width(100.0);
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let (icon, _) = ui.allocate_exact_size(vec2(20.0, 32.0), Sense::hover());
+                        paint_icon(ui.painter(), icon.center(), Icon::Headphones, SECOND);
+                        let fader =
+                            Fader { label: "Headphone mix", min: 0.0, max: 1.0, rest: Some(0.0), step: 0.05, ticks: 0, width: 72.0 };
+                        fader.show(ui, &mut self.saved.cue_mix).on_hover_text("Headphones: cued channels on the left, the mix on the right");
+                    });
+                } else {
+                    switch(ui, &mut self.split, "Split cue", "Headphone channels on the left, the mix on the right. Use a DJ splitter cable");
+                }
                 switch(ui, &mut self.bypass, "Original sound", "Compare with master processing off (B)");
             });
         });
@@ -512,14 +548,18 @@ impl Needledrop {
         }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-            for (curve, name) in [(false, "Waveforms"), (true, "Equalizer")] {
-                if text_button(ui, None, name, self.saved.curve_view == curve).clicked() {
-                    self.saved.curve_view = curve;
+            for (curve, name) in [(Desk::Waves, "Waveforms"), (Desk::Equalizer, "Equalizer"), (Desk::Sampler, "Sampler")] {
+                if text_button(ui, None, name, self.saved.desk == curve).clicked() {
+                    self.saved.desk = curve;
                 }
             }
             ui.add_space(8.0);
-            if !self.saved.curve_view {
+            if self.saved.desk != Desk::Equalizer {
                 switch(ui, &mut self.saved.quantize, "Quantize", "Cues and loops land on the beat");
+                switch(ui, &mut self.saved.beatmix, "Beat match", "Mix now and Auto line up tempo and beats, then ease back to normal speed");
+                if switch(ui, &mut self.saved.autogain, "Auto gain", "Set the trim so both decks are equally loud").changed() {
+                    (0..2).for_each(|d| self.level_out(d));
+                }
                 return;
             }
             for name in ["Zero", "Classical", "Club", "Dance", "Full Bass", "Pop", "Rock", "Soft", "Techno"] {
@@ -529,8 +569,12 @@ impl Needledrop {
                 }
             }
         });
-        let eq = spare.max(if self.saved.curve_view { 196.0 } else { 140.0 });
-        if self.saved.curve_view { self.equalizer(ui, eq) } else { self.waves(ui, eq) }
+        let eq = spare.max(if self.saved.desk == Desk::Equalizer { 196.0 } else { 140.0 });
+        match self.saved.desk {
+            Desk::Waves => self.waves(ui, eq),
+            Desk::Equalizer => self.equalizer(ui, eq),
+            Desk::Sampler => self.sampler(ui, eq),
+        }
         self.console(ui);
         if let Some(e) = &self.error {
             ui.label(RichText::new(e).font(body(14.0)).color(ERROR));

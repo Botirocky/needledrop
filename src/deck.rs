@@ -32,9 +32,10 @@ pub enum Param {
     FxPeriod,
     Grid,
     Listen,
+    Vocal,
 }
 
-const PARAMS: usize = 25;
+const PARAMS: usize = 26;
 const NO_HOLD: u64 = u64::MAX;
 const FADE: u32 = 256;
 pub const REEL_MINUTES: usize = 25;
@@ -66,11 +67,23 @@ impl Reel {
         (frames.len() > 8).then_some(Self { frames, rate })
     }
 
+    pub fn synth(frames: Vec<[f32; 2]>, rate: u32) -> Self {
+        Self { frames: frames.into_iter().map(|f| f.map(|s| (s.clamp(-1.0, 1.0) * 32767.0) as i16)).collect(), rate: rate as f64 }
+    }
+
+    pub fn step(&self, out_rate: f64) -> f64 {
+        self.rate / out_rate
+    }
+
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+
     fn mono(&self, i: i64) -> f32 {
         usize::try_from(i).ok().and_then(|i| self.frames.get(i)).map_or(0.0, |f| f[0] as f32 + f[1] as f32)
     }
 
-    fn sample(&self, at: f64) -> [f32; 2] {
+    pub fn sample(&self, at: f64) -> [f32; 2] {
         let i = at.floor() as i64;
         let t = (at - i as f64) as f32;
         let get = |i: i64| {
@@ -556,12 +569,23 @@ struct Effect {
     passes: [[Pass; 4]; 2],
     held: [f32; 2],
     count: f32,
+    bands: [[f32; 2]; 2],
+    turn: f32,
 }
 
 impl Effect {
     fn new(rate: f32) -> Self {
         let line = || Line::new((rate * 0.012) as usize);
-        Self { amount: 0.0, gate: 1.0, delay: [line(), line()], passes: Default::default(), held: [0.0; 2], count: 0.0 }
+        Self {
+            amount: 0.0,
+            gate: 1.0,
+            delay: [line(), line()],
+            passes: Default::default(),
+            held: [0.0; 2],
+            count: 0.0,
+            bands: Default::default(),
+            turn: 0.0,
+        }
     }
 
     fn run(&mut self, kind: u32, target: f32, phase: f32, rate: f32, frame: [f32; 2]) -> [f32; 2] {
@@ -605,6 +629,21 @@ impl Effect {
                 }
                 let mix = (depth * 8.0).min(1.0);
                 out = std::array::from_fn(|c| out[c] + (self.held[c] - out[c]) * mix);
+            }
+            5 => out = out.map(|x| x * (1.0 - depth * wave)),
+            6 => {
+                let f = 2.0 * (std::f32::consts::PI * (250.0 * 16f32.powf(wave)).min(rate / 7.0) / rate).sin();
+                for (x, [low, band]) in out.iter_mut().zip(&mut self.bands) {
+                    *low += f * *band;
+                    let high = *x - *low - 0.35 * *band;
+                    *band += f * high;
+                    *x += (*band * 0.8 + *low * 0.4 - *x) * depth;
+                }
+            }
+            7 => {
+                self.turn = (self.turn + 60.0 * 16f32.powf(wave) / rate).fract();
+                let carrier = (std::f32::consts::TAU * self.turn).sin();
+                out = out.map(|x| x * (1.0 - depth + depth * carrier));
             }
             _ => {}
         }
@@ -657,6 +696,8 @@ pub struct Strip {
     drive: Drive,
     effect: Effect,
     listen: f32,
+    vocal: f32,
+    bass: f32,
     pub phones: [f32; 2],
 }
 
@@ -685,6 +726,8 @@ impl Strip {
             drive: Drive::default(),
             effect: Effect::new(r),
             listen: 0.0,
+            vocal: 0.0,
+            bass: 0.0,
             phones: [0.0; 2],
         }
     }
@@ -830,6 +873,12 @@ impl Strip {
         let phase = (at / period).rem_euclid(1.0);
         let amount = self.shared.get(Param::FxAmount);
         self.listen += (self.shared.get(Param::Listen) - self.listen) * 0.002;
+        self.vocal += (self.shared.get(Param::Vocal) - self.vocal) * 0.002;
+        let mid = (frame[0] + frame[1]) * 0.5;
+        self.bass += (mid - self.bass) * (std::f32::consts::TAU * 180.0 / self.rate).min(1.0);
+        if self.vocal > 0.001 {
+            frame = frame.map(|s| s - (mid - self.bass) * self.vocal);
+        }
         let mut dry = [0.0; 2];
         for (c, s) in frame.iter().enumerate() {
             let mut x = (*s * self.trim) as f64;
@@ -1009,7 +1058,7 @@ mod tests {
 
     #[test]
     fn every_effect_stays_bounded_and_does_something() {
-        for kind in 0..=4 {
+        for kind in 0..=7 {
             let mut fx = Effect::new(48000.0);
             let (mut peak, mut change) = (0.0f32, 0.0f32);
             for i in 0..96000 {
@@ -1022,5 +1071,25 @@ mod tests {
             assert!(peak < 2.0, "{kind}: {peak}");
             assert_eq!(change > 0.05, kind > 0, "{kind}: {change}");
         }
+    }
+
+    #[test]
+    fn vocal_cut_removes_the_middle_and_keeps_the_sides_and_the_bass() {
+        let level = |hz: f32, sides: [f32; 2], cut: f32| {
+            let shared = DeckShared::new();
+            shared.set(Param::Vocal, cut);
+            shared.playing.store(true, Ordering::Relaxed);
+            let mut strip = Strip::new(shared, 48000);
+            let data: Vec<f32> = (0..96000)
+                .flat_map(|i| sides.map(|s| s * (i as f32 * std::f32::consts::TAU * hz / 48000.0).sin() * 0.5))
+                .collect();
+            let source = SamplesBuffer::new(ChannelCount::new(2).unwrap(), SampleRate::new(48000).unwrap(), data);
+            strip.stream = Some(Stream::new(source));
+            (0..72000).map(|_| strip.run()[0].abs()).skip(48000).fold(0.0, f32::max)
+        };
+        assert!(level(1000.0, [1.0, 1.0], 0.0) > 0.45);
+        assert!(level(1000.0, [1.0, 1.0], 1.0) < 0.12);
+        assert!(level(1000.0, [1.0, -1.0], 1.0) > 0.45);
+        assert!(level(50.0, [1.0, 1.0], 1.0) > 0.4);
     }
 }

@@ -11,6 +11,7 @@ pub struct Analysis {
     pub key: Option<Tone>,
     pub detail: Vec<[u8; 3]>,
     pub hop: f32,
+    pub loud: f32,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
@@ -35,7 +36,7 @@ impl Grid {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Tone {
     pub root: u8,
     pub minor: bool,
@@ -48,7 +49,7 @@ impl Tone {
         Self { root: (self.root as i32 + by).rem_euclid(12) as u8, ..self }
     }
 
-    fn number(self) -> u8 {
+    pub fn number(self) -> u8 {
         let major = if self.minor { self.root + 3 } else { self.root } % 12;
         (major * 7 + 7) % 12 + 1
     }
@@ -128,7 +129,11 @@ pub fn analyze(path: &Path) -> Option<Analysis> {
     let hop = HOP as f32 / rate;
     let detail = hops.iter().map(|h| [h[0], h[1], h[4]].map(|v| (v / top * 255.0).min(255.0) as u8)).collect();
     let grid = tempo(&onsets, hop).map(|bpm| align(&onsets, hop, bpm));
-    Some(Analysis { wave, grid, key: tone(&thin, rate / 4.0), detail, hop })
+    let mut power: Vec<f32> = hops.iter().map(|h| h[2] / HOP as f32).collect();
+    power.sort_by(f32::total_cmp);
+    let upper = &power[power.len() / 2..];
+    let loud = 10.0 * (upper.iter().sum::<f32>() / upper.len().max(1) as f32).max(1e-9).log10();
+    Some(Analysis { wave, grid, key: tone(&thin, rate / 4.0), detail, hop, loud })
 }
 
 fn align(onsets: &[f32], hop: f32, bpm: f32) -> Grid {

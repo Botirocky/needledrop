@@ -30,6 +30,9 @@ pub enum Icon {
     Refresh,
     Save,
     Headphones,
+    Moon,
+    Expand,
+    Menu,
 }
 
 pub fn paint_icon(p: &egui::Painter, c: Pos2, icon: Icon, color: Color32) {
@@ -120,6 +123,21 @@ pub fn paint_icon(p: &egui::Painter, c: Pos2, icon: Icon, color: Color32) {
                 p.rect_filled(Rect::from_min_max(at(x - 0.5, 0.0), at(x + 3.0, 6.5)), 1.0, color);
             }
         }
+        Icon::Moon => {
+            let outer = (0..=20).map(|i| c + Vec2::angled(0.135 + 4.443 * i as f32 / 20.0) * 6.5);
+            let inner = (0..=14).map(|i| at(3.2, -3.2) + Vec2::angled(-2.468 - 2.917 * i as f32 / 14.0) * 5.2);
+            p.add(Shape::closed_line(outer.chain(inner).collect(), s));
+        }
+        Icon::Expand => {
+            for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                line(&[(x * 2.5, y * 6.0), (x * 6.5, y * 6.0), (x * 6.5, y * 2.5)]);
+            }
+        }
+        Icon::Menu => {
+            for y in [-4.5, 0.0, 4.5] {
+                line(&[(-6.0, y), (6.0, y)]);
+            }
+        }
         Icon::Plus => {
             line(&[(-5.5, 0.0), (5.5, 0.0)]);
             line(&[(0.0, -5.5), (0.0, 5.5)]);
@@ -152,6 +170,42 @@ pub fn paint_icon(p: &egui::Painter, c: Pos2, icon: Icon, color: Color32) {
             line(&[(-6.5, 3.5), (-6.5, 6.5), (6.5, 6.5), (6.5, 3.5)]);
         }
     }
+}
+
+pub fn star(p: &egui::Painter, c: Pos2, r: f32, color: Color32) {
+    let tip = |i: usize, r: f32| c + Vec2::angled(std::f32::consts::TAU * (i as f32 / 10.0 - 0.25)) * r;
+    let points: Vec<Pos2> = (0..10).map(|i| tip(i, if i % 2 == 0 { r } else { r * 0.45 })).collect();
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(c, color);
+    points.iter().for_each(|v| mesh.colored_vertex(*v, color));
+    (0..10).for_each(|i| mesh.add_triangle(0, i + 1, (i + 1) % 10 + 1));
+    p.add(Shape::mesh(mesh));
+    p.add(Shape::closed_line(points, Stroke::new(0.5, color)));
+}
+
+pub fn stars(ui: &mut Ui, rect: Rect, id: egui::Id, value: u8, shown: bool) -> Option<u8> {
+    let r = ui.interact(rect, id, Sense::click());
+    r.widget_info(|| WidgetInfo::slider(true, value as f64, "Rating"));
+    let step = (rect.width() / 5.0).min(24.0);
+    let at = r.hover_pos().map(|p| (((p.x - rect.left()) / step).floor() as i32 + 1).clamp(1, 5) as u8);
+    let mut picked = None;
+    if r.has_focus() {
+        let keys = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5];
+        picked = keys.into_iter().position(|k| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, k))).map(|i| i as u8 + 1);
+    }
+    if shown || value > 0 || at.is_some() {
+        for i in 1..=5u8 {
+            let c = pos2(rect.left() + step * (i as f32 - 0.5), rect.center().y);
+            let color = if i <= at.unwrap_or(value) { accent() } else { HOVER };
+            star(ui.painter(), c, step * 0.36, color);
+        }
+    }
+    focus_ring(ui, &r, rect, 4.0);
+    if r.clicked() {
+        picked = at;
+    }
+    r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Rate this track, click the same star again to clear");
+    picked
 }
 
 pub fn focus_ring(ui: &Ui, r: &Response, rect: Rect, radius: f32) {
