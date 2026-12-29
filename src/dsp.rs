@@ -3,15 +3,20 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
-pub const BANDS: [f32; 10] = [
-    31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
-];
-pub const GAIN_RANGE: f32 = 12.0;
+pub const BANDS: [f32; 10] = [60.0, 170.0, 310.0, 600.0, 1000.0, 3000.0, 6000.0, 12000.0, 14000.0, 16000.0];
+pub const GAIN_MIN: f32 = -24.0;
+pub const GAIN_MAX: f32 = 12.0;
 pub const TAP_LEN: usize = 8192;
-const Q: f64 = 1.41;
-const Q_EDGE: f64 = 0.9;
 const CEILING: f32 = 0.97;
 const BLOCK: usize = 256;
+
+pub fn gain_from_slider(t: f32) -> f32 {
+    if t < 0.0 { t * -GAIN_MIN } else { t * GAIN_MAX }
+}
+
+pub fn slider_from_gain(db: f32) -> f32 {
+    if db < 0.0 { db / -GAIN_MIN } else { db / GAIN_MAX }
+}
 
 pub fn load(a: &AtomicU32) -> f32 {
     f32::from_bits(a.load(Ordering::Relaxed))
@@ -36,8 +41,18 @@ impl Coef {
     }
 
     pub fn band(index: usize, gain_db: f32, rate: f64) -> Self {
-        let q = if index == 0 || index == BANDS.len() - 1 { Q_EDGE } else { Q };
-        Self::peak(BANDS[index] as f64, q, gain_db, rate)
+        let below = if index == 0 { 0.0 } else { BANDS[index - 1] };
+        let (freq, width) = (BANDS[index] as f64, (BANDS[index] - below) as f64);
+        if gain_db.abs() < 0.01 || freq >= rate * 0.49 {
+            return Self::identity();
+        }
+        let a = 10f64.powf(gain_db as f64 / 40.0);
+        let cos = (2.0 * PI * freq / rate).cos();
+        let alpha = (PI * width / rate).tan();
+        Self::normalized(
+            [1.0 + alpha * a, -2.0 * cos, 1.0 - alpha * a],
+            [1.0 + alpha / a, -2.0 * cos, 1.0 - alpha / a],
+        )
     }
 
     pub fn peak(freq: f64, q: f64, gain_db: f32, rate: f64) -> Self {
@@ -139,6 +154,7 @@ impl Tap {
 pub struct Shared {
     gains: [AtomicU32; 10],
     preamp_db: AtomicU32,
+    balance: AtomicU32,
     width: AtomicU32,
     comp: AtomicU32,
     volume: AtomicU32,
@@ -155,6 +171,7 @@ impl Shared {
         Arc::new(Self {
             gains: Default::default(),
             preamp_db: AtomicU32::new(0f32.to_bits()),
+            balance: AtomicU32::new(0),
             width: AtomicU32::new(1f32.to_bits()),
             comp: AtomicU32::new(0),
             volume: AtomicU32::new(0),
@@ -181,7 +198,7 @@ impl Shared {
     }
 
     pub fn set_gain(&self, band: usize, db: f32) {
-        self.gains[band].store(db.clamp(-GAIN_RANGE, GAIN_RANGE).to_bits(), Ordering::Relaxed);
+        self.gains[band].store(db.clamp(GAIN_MIN, GAIN_MAX).to_bits(), Ordering::Relaxed);
         self.bump();
     }
 
@@ -191,6 +208,11 @@ impl Shared {
 
     pub fn set_preamp(&self, db: f32) {
         self.preamp_db.store(db.to_bits(), Ordering::Relaxed);
+        self.bump();
+    }
+
+    pub fn set_balance(&self, balance: f32) {
+        self.balance.store(balance.to_bits(), Ordering::Relaxed);
         self.bump();
     }
 
@@ -219,6 +241,7 @@ pub struct Master {
     active: Vec<usize>,
     states: [[State; 10]; 2],
     preamp: f64,
+    balance: f32,
     width: f32,
     comp: f32,
     limiter: bool,
@@ -241,6 +264,7 @@ impl Master {
             active: Vec::with_capacity(10),
             states: Default::default(),
             preamp: 1.0,
+            balance: 0.0,
             width: 1.0,
             comp: 0.0,
             limiter: true,
@@ -270,6 +294,7 @@ impl Master {
             }
         }
         self.preamp = 10f64.powf(load(&self.shared.preamp_db) as f64 / 20.0);
+        self.balance = load(&self.shared.balance);
         self.width = load(&self.shared.width);
         self.comp = load(&self.shared.comp);
         self.limiter = self.shared.limiter.load(Ordering::Relaxed);
@@ -303,6 +328,11 @@ impl Master {
                 let mid = (frame[0] + frame[1]) * 0.5;
                 let side = (frame[0] - frame[1]) * 0.5 * self.width;
                 frame = [mid + side, mid - side];
+            }
+            if self.balance > 0.001 {
+                frame = [frame[0] * (1.0 - self.balance), frame[1] + frame[0] * self.balance];
+            } else if self.balance < -0.001 {
+                frame = [frame[0] - frame[1] * self.balance, frame[1] * (1.0 + self.balance)];
             }
         }
         if self.limiter || self.bypass {
@@ -359,6 +389,28 @@ mod tests {
     }
 
     #[test]
+    fn slider_travel_matches_strawberry() {
+        assert_eq!([-1.0, -0.5, 0.0, 0.5, 1.0].map(gain_from_slider), [-24.0, -12.0, 0.0, 6.0, 12.0]);
+        for t in [-0.8, -0.1, 0.0, 0.3, 0.9] {
+            assert!((slider_from_gain(gain_from_slider(t)) - t).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn balance_folds_one_side_into_the_other() {
+        let side = |balance: f32| {
+            let shared = Shared::new();
+            shared.set_volume(1.0);
+            shared.set_balance(balance);
+            let mut master = Master::new(shared, 48000);
+            (0..9000).map(|_| master.run([0.2, 0.1])).last().unwrap()
+        };
+        assert!((side(1.0)[0]).abs() < 1e-4 && (side(1.0)[1] - 0.3).abs() < 1e-3);
+        assert!((side(-1.0)[1]).abs() < 1e-4 && (side(-1.0)[0] - 0.3).abs() < 1e-3);
+        assert!((side(0.0)[0] - 0.2).abs() < 1e-3);
+    }
+
+    #[test]
     fn flat_eq_is_transparent() {
         for f in [40.0, 1000.0, 15000.0] {
             assert!(curve_db(&[0.0; 10], f).abs() < 1e-6);
@@ -389,7 +441,7 @@ mod tests {
     fn master_boosts_a_real_tone_by_the_band_gain() {
         let level = |gain: f32| {
             let shared = Shared::new();
-            shared.set_gain(5, gain);
+            shared.set_gain(4, gain);
             rms(&render(shared, sine(1000.0, 0.1))[24000..])
         };
         let db = 20.0 * (level(6.0) / level(0.0)).log10();

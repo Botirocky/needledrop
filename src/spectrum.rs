@@ -13,6 +13,7 @@ pub struct Spectrum {
     window: Vec<f32>,
     frames: Vec<[f32; 2]>,
     work: Vec<Complex<f32>>,
+    pub raw: [f32; BARS],
     pub level: Vec<f32>,
     pub peak: Vec<f32>,
     pub vu: [f32; 2],
@@ -36,6 +37,7 @@ impl Spectrum {
             window,
             frames: vec![[0.0; 2]; FFT],
             work: vec![Complex::default(); FFT],
+            raw: [0.0; BARS],
             level: vec![0.0; BARS],
             peak: vec![0.0; BARS],
             vu: [0.0; 2],
@@ -79,6 +81,7 @@ impl Spectrum {
                 *slot = needle(20.0 * rms.max(1e-9).log10() + 11.0);
             }
         }
+        self.raw = target;
         let rise = 1.0 - (-dt / 0.018).exp();
         let fall = 1.0 - (-dt / 0.16).exp();
         for ((level, peak), t) in self.level.iter_mut().zip(&mut self.peak).zip(target) {

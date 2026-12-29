@@ -20,9 +20,10 @@ pub enum Param {
     Speed,
     EchoTime,
     Loop,
+    ReplayGain,
 }
 
-const PARAMS: usize = 13;
+const PARAMS: usize = 14;
 const NO_SEEK: u64 = u64::MAX;
 
 pub struct DeckShared {
@@ -92,9 +93,15 @@ pub struct Stream {
     done: bool,
     tape: Vec<[f32; 2]>,
     replay: Option<usize>,
+    gain: f32,
 }
 
 impl Stream {
+    pub fn with_gain(mut self, db: f32) -> Self {
+        self.gain = 10f32.powf(db / 20.0);
+        self
+    }
+
     pub fn new(src: impl Source + Send + 'static) -> Self {
         Self {
             src: Box::new(src),
@@ -104,6 +111,7 @@ impl Stream {
             done: false,
             tape: Vec::new(),
             replay: None,
+            gain: 1.0,
         }
     }
 
@@ -261,6 +269,8 @@ pub struct Strip {
     version: u64,
     tick: u32,
     pub stream: Option<Stream>,
+    queued: Option<(Stream, u32)>,
+    pub spent: Option<Stream>,
     eq: [Coef; 3],
     eq_state: [[State; 3]; 2],
     filter: f32,
@@ -283,6 +293,8 @@ impl Strip {
             version: 0,
             tick: 0,
             stream: None,
+            queued: None,
+            spent: None,
             eq: [Coef::identity(); 3],
             eq_state: Default::default(),
             filter: 0.0,
@@ -342,6 +354,10 @@ impl Strip {
         }
     }
 
+    pub fn queue(&mut self, stream: Option<Stream>, generation: u32) -> Option<Stream> {
+        std::mem::replace(&mut self.queued, stream.map(|s| (s, generation))).map(|q| q.0)
+    }
+
     pub fn swap(&mut self, stream: Option<Stream>, play: bool, generation: u32) -> Option<Stream> {
         self.gate = 0.0;
         self.shared.pos.store(0, Ordering::Relaxed);
@@ -362,13 +378,22 @@ impl Strip {
         if (playing || self.gate > 0.001)
             && let Some(stream) = &mut self.stream
         {
-            match stream.next(self.shared.get(Param::Speed), self.shared.get(Param::Loop), self.rate as f64) {
-                Some(f) => frame = f.map(|s| s * self.gate),
-                None if playing && self.shared.seek.load(Ordering::Acquire) == NO_SEEK => {
+            let (speed, length, rate) = (self.shared.get(Param::Speed), self.shared.get(Param::Loop), self.rate as f64);
+            let mut next = stream.next(speed, length, rate);
+            if next.is_none() && playing && self.shared.seek.load(Ordering::Acquire) == NO_SEEK {
+                if let Some((fresh, generation)) = self.queued.take() {
+                    self.spent = Some(std::mem::replace(stream, fresh));
+                    next = stream.next(speed, length, rate);
+                    self.shared.pos.store(0, Ordering::Relaxed);
+                    self.shared.generation.store(generation, Ordering::Release);
+                } else {
                     self.shared.playing.store(false, Ordering::Relaxed);
                     self.shared.ended.store(true, Ordering::Release);
                 }
-                None => {}
+            }
+            if let Some(f) = next {
+                let level = if self.shared.get(Param::ReplayGain) > 0.5 { stream.gain } else { 1.0 };
+                frame = f.map(|s| s * self.gate * level);
             }
         }
         self.trim += (self.shared.get(Param::Trim) - self.trim) * 0.002;

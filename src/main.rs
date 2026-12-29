@@ -1,11 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod analysis;
+mod analyzer;
 mod app;
 mod audio;
 mod deck;
 mod dsp;
 mod library;
+mod media;
+mod playlist;
 mod spectrum;
 mod theme;
 mod widgets;

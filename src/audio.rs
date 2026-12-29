@@ -15,6 +15,7 @@ struct Load {
     deck: usize,
     stream: Option<Stream>,
     play: bool,
+    queued: bool,
     generation: u32,
 }
 
@@ -37,7 +38,19 @@ impl Iterator for Console {
         }
         if self.tick == 0 {
             while let Ok(l) = self.loads.try_recv() {
-                if let Some(old) = self.strips[l.deck].swap(l.stream, l.play, l.generation) {
+                let strip = &mut self.strips[l.deck];
+                let waiting = strip.queue(None, 0);
+                let old = if l.queued {
+                    strip.queue(l.stream, l.generation)
+                } else {
+                    strip.swap(l.stream, l.play, l.generation)
+                };
+                for stream in [waiting, old].into_iter().flatten() {
+                    let _ = self.trash.send(stream);
+                }
+            }
+            for strip in &mut self.strips {
+                if let Some(old) = strip.spent.take() {
                     let _ = self.trash.send(old);
                 }
             }
@@ -79,6 +92,7 @@ pub struct Engine {
     loads: Sender<Load>,
     trash: Receiver<Stream>,
     generation: [u32; 2],
+    issued: [u32; 2],
     recording: Option<Recording>,
     pub decks: [Arc<DeckShared>; 2],
     pub shared: Arc<Shared>,
@@ -126,6 +140,7 @@ impl Engine {
             loads,
             trash,
             generation: [0; 2],
+            issued: [0; 2],
             recording: None,
             decks,
             shared,
@@ -133,12 +148,42 @@ impl Engine {
         (engine, console)
     }
 
-    pub fn load(&mut self, deck: usize, path: &Path, autoplay: bool) -> Result<Option<Duration>, String> {
+    fn open(path: &Path, gain: f32) -> Result<(Stream, Option<Duration>), String> {
         let file = File::open(path).map_err(|e| format!("Cannot open file: {e}"))?;
         let decoder = Decoder::try_from(file).map_err(|e| format!("Cannot play file: {e}"))?;
         let duration = decoder.total_duration();
-        self.swap(deck, Some(Stream::new(decoder)), autoplay);
+        Ok((Stream::new(decoder).with_gain(gain), duration))
+    }
+
+    pub fn load(&mut self, deck: usize, path: &Path, gain: f32, autoplay: bool) -> Result<Option<Duration>, String> {
+        let (stream, duration) = Self::open(path, gain)?;
+        self.swap(deck, Some(stream), autoplay);
         Ok(duration)
+    }
+
+    pub fn preload(&mut self, deck: usize, path: &Path, gain: f32) -> Result<u32, String> {
+        let (stream, _) = Self::open(path, gain)?;
+        Ok(self.enqueue(deck, Some(stream)))
+    }
+
+    pub fn cancel_preload(&mut self, deck: usize) {
+        self.enqueue(deck, None);
+    }
+
+    fn enqueue(&mut self, deck: usize, stream: Option<Stream>) -> u32 {
+        self.trash.try_iter().for_each(drop);
+        self.issued[deck] += 1;
+        let generation = self.issued[deck];
+        let _ = self.loads.send(Load { deck, stream, play: false, queued: true, generation });
+        generation
+    }
+
+    pub fn adopt(&mut self, deck: usize, generation: u32) -> bool {
+        let moved = self.decks[deck].generation.load(Ordering::Acquire) == generation;
+        if moved {
+            self.generation[deck] = generation;
+        }
+        moved
     }
 
     pub fn eject(&mut self, deck: usize) {
@@ -147,10 +192,11 @@ impl Engine {
 
     fn swap(&mut self, deck: usize, stream: Option<Stream>, play: bool) {
         self.trash.try_iter().for_each(drop);
-        self.generation[deck] += 1;
+        self.issued[deck] += 1;
+        self.generation[deck] = self.issued[deck];
         self.decks[deck].cancel_seek();
         self.decks[deck].playing.store(false, Ordering::Relaxed);
-        let _ = self.loads.send(Load { deck, stream, play, generation: self.generation[deck] });
+        let _ = self.loads.send(Load { deck, stream, play, queued: false, generation: self.generation[deck] });
     }
 
     fn ready(&self, deck: usize) -> bool {
@@ -276,6 +322,38 @@ mod tests {
     }
 
     #[test]
+    fn queued_track_follows_without_a_gap() {
+        let dir = std::env::temp_dir().join(format!("needledrop-gap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.wav"), dir.join("b.wav"));
+        tone(&a, 500.0, 1.0);
+        tone(&b, 500.0, 1.0);
+        let (mut engine, mut console) = Engine::offline(SampleRate::new(48000).unwrap());
+        engine.shared.set_volume(1.0);
+        engine.decks[0].set(Param::ReplayGain, 1.0);
+        engine.load(0, &a, 0.0, true).unwrap();
+        let next = engine.preload(0, &b, -6.0206).unwrap();
+        let mut pull = |n: usize| console.by_ref().take(n * 2).collect::<Vec<f32>>();
+        pull(24000);
+        assert!(!engine.adopt(0, next));
+        let seam = pull(24480);
+        let longest = seam.iter().step_by(2).fold((0, 0), |(run, top): (usize, usize), s| {
+            let run = if s.abs() < 1e-4 { run + 1 } else { 0 };
+            (run, top.max(run))
+        });
+        assert!(longest.1 < 12, "{}", longest.1);
+        assert!(engine.adopt(0, next) && engine.playing(0) && engine.position(0) < 0.05);
+        pull(4800);
+        assert!((strength(&pull(9600), 500.0) - 0.15).abs() < 0.01);
+
+        let next = engine.preload(0, &a, 0.0).unwrap();
+        engine.cancel_preload(0);
+        pull(48000);
+        assert!(!engine.adopt(0, next) && engine.finished(0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn two_decks_mix_seek_end_and_record() {
         let dir = std::env::temp_dir().join(format!("needledrop-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -284,8 +362,8 @@ mod tests {
         tone(&b, 2000.0, 3.0);
         let (mut engine, mut console) = Engine::offline(SampleRate::new(48000).unwrap());
         engine.shared.set_volume(1.0);
-        engine.load(0, &a, true).unwrap();
-        engine.load(1, &b, true).unwrap();
+        engine.load(0, &a, 0.0, true).unwrap();
+        engine.load(1, &b, 0.0, true).unwrap();
         engine.record(mix.clone()).unwrap();
         let mut pull = |n: usize| console.by_ref().take(n * 2).collect::<Vec<f32>>();
         pull(24000);

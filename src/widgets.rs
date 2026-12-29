@@ -17,6 +17,18 @@ pub enum Icon {
     Folder,
     Trash,
     Record,
+    Library,
+    Sliders,
+    Mixer,
+    Gear,
+    Plus,
+    Close,
+    Search,
+    Chevron,
+    ChevronDown,
+    Volume,
+    Refresh,
+    Save,
 }
 
 pub fn paint_icon(p: &egui::Painter, c: Pos2, icon: Icon, color: Color32) {
@@ -72,12 +84,71 @@ pub fn paint_icon(p: &egui::Painter, c: Pos2, icon: Icon, color: Color32) {
         Icon::Record => {
             p.circle_filled(c, 5.0, color);
         }
+        Icon::Library => {
+            line(&[(-7.0, -7.0), (-7.0, 7.0)]);
+            line(&[(-3.0, -7.0), (-3.0, 7.0)]);
+            line(&[(1.0, -6.5), (6.5, 6.5)]);
+        }
+        Icon::Sliders => {
+            for (x, y) in [(-5.5, 2.5), (0.0, -3.0), (5.5, 0.5)] {
+                line(&[(x, -7.0), (x, y - 2.0)]);
+                line(&[(x, y + 2.0), (x, 7.0)]);
+                line(&[(x - 2.5, y), (x + 2.5, y)]);
+            }
+        }
+        Icon::Mixer => {
+            for x in [-4.5, 4.5] {
+                p.circle_stroke(at(x, -2.0), 3.6, s);
+                p.circle_filled(at(x, -2.0), 1.0, color);
+            }
+            line(&[(-7.5, 6.0), (7.5, 6.0)]);
+            line(&[(1.5, 4.0), (1.5, 8.0)]);
+        }
+        Icon::Gear => {
+            p.circle_stroke(c, 2.4, s);
+            p.circle_stroke(c, 5.4, s);
+            for i in 0..8 {
+                let d = Vec2::angled(i as f32 * std::f32::consts::TAU / 8.0);
+                p.line_segment([c + d * 5.4, c + d * 7.8], s);
+            }
+        }
+        Icon::Plus => {
+            line(&[(-5.5, 0.0), (5.5, 0.0)]);
+            line(&[(0.0, -5.5), (0.0, 5.5)]);
+        }
+        Icon::Close => {
+            line(&[(-3.5, -3.5), (3.5, 3.5)]);
+            line(&[(-3.5, 3.5), (3.5, -3.5)]);
+        }
+        Icon::Search => {
+            p.circle_stroke(at(-1.0, -1.0), 4.6, s);
+            line(&[(2.4, 2.4), (6.0, 6.0)]);
+        }
+        Icon::Chevron => line(&[(-1.5, -3.5), (2.0, 0.0), (-1.5, 3.5)]),
+        Icon::ChevronDown => line(&[(-3.5, -1.5), (0.0, 2.0), (3.5, -1.5)]),
+        Icon::Volume => {
+            line(&[(-7.0, -2.5), (-4.0, -2.5), (0.0, -6.0), (0.0, 6.0), (-4.0, 2.5), (-7.0, 2.5), (-7.0, -2.5)]);
+            for (r, a) in [(3.5, 0.7), (6.5, 0.8)] {
+                let arc = (0..=8).map(|i| at(0.5, 0.0) + Vec2::angled(-a + 2.0 * a * i as f32 / 8.0) * r).collect();
+                p.add(Shape::line(arc, s));
+            }
+        }
+        Icon::Refresh => {
+            let arc = (0..=20).map(|i| c + Vec2::angled(-0.5 + 5.2 * i as f32 / 20.0) * 5.8).collect();
+            p.add(Shape::line(arc, s));
+            line(&[(6.6, -6.4), (5.2, -2.6), (1.6, -3.6)]);
+        }
+        Icon::Save => {
+            line(&[(0.0, -7.0), (0.0, 3.0)]);
+            line(&[(-3.5, -0.5), (0.0, 3.0), (3.5, -0.5)]);
+            line(&[(-6.5, 3.5), (-6.5, 6.5), (6.5, 6.5), (6.5, 3.5)]);
+        }
     }
 }
 
 fn focus_ring(ui: &Ui, r: &Response, rect: Rect, radius: f32) {
     if r.has_focus() {
-        ui.painter().rect_stroke(rect.expand(2.0), radius + 2.0, Stroke::new(1.5, AMBER), StrokeKind::Outside);
+        ui.painter().rect_stroke(rect.expand(2.0), radius + 2.0, Stroke::new(1.5, accent()), StrokeKind::Outside);
     }
 }
 
@@ -86,14 +157,15 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, label: &str, on: bool) -> Response {
     r.widget_info(|| WidgetInfo::selected(Role::Button, true, on, label));
     let hot = ui.ctx().animate_bool(r.id, r.hovered());
     ui.painter().rect_filled(rect, 8.0, HOVER.gamma_multiply(hot));
-    paint_icon(ui.painter(), rect.center(), icon, if on { AMBER } else { mix(SECOND, TEXT, hot) });
+    paint_icon(ui.painter(), rect.center(), icon, if on { accent() } else { mix(SECOND, TEXT, hot) });
     focus_ring(ui, &r, rect, 8.0);
     r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(label)
 }
 
 pub fn play_button(ui: &mut Ui, playing: bool, deck: &str) -> Response {
     let (rect, r) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
-    let label = format!("{} deck {deck}", if playing { "Pause" } else { "Play" });
+    let verb = if playing { "Pause" } else { "Play" };
+    let label = if deck.is_empty() { format!("{verb} (Space)") } else { format!("{verb} deck {deck}") };
     r.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
     let hot = ui.ctx().animate_bool(r.id, r.hovered());
     let radius = if r.is_pointer_button_down_on() { 15.0 } else { 16.0 };
@@ -134,11 +206,50 @@ pub fn switch(ui: &mut Ui, on: &mut bool, label: &str, hint: &str) -> Response {
     r.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, *on, label));
     let t = ui.ctx().animate_bool(r.id, *on);
     let pill = Rect::from_min_size(pos2(rect.left(), rect.center().y - 10.0), vec2(36.0, 20.0));
-    ui.painter().rect(pill, 10.0, mix(HOVER, AMBER, t), hairline(), StrokeKind::Inside);
+    ui.painter().rect(pill, 10.0, mix(HOVER, accent(), t), hairline(), StrokeKind::Inside);
     ui.painter().circle_filled(pos2(pill.left() + 10.0 + 16.0 * t, pill.center().y), 7.0, mix(SECOND, BG, t));
     ui.painter().galley(pos2(pill.right() + 8.0, rect.center().y - galley.size().y / 2.0), galley, TEXT);
     focus_ring(ui, &r, rect, 8.0);
     r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint)
+}
+
+pub fn tab(ui: &mut Ui, label: &str, on: bool) -> Response {
+    let galley = ui.painter().layout_no_wrap(label.into(), body(14.0), TEXT);
+    let (rect, r) = ui.allocate_exact_size(vec2(galley.size().x + 24.0, 32.0), Sense::click());
+    r.widget_info(|| WidgetInfo::selected(Role::Tab, true, on, label));
+    let hot = ui.ctx().animate_bool(r.id, r.hovered());
+    ui.painter().rect_filled(rect, 8.0, if on { HOVER } else { RAISED.gamma_multiply(hot) });
+    let color = if on { TEXT } else { mix(SECOND, TEXT, hot) };
+    ui.painter().galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, color);
+    focus_ring(ui, &r, rect, 8.0);
+    r.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+pub fn search(ui: &mut Ui, id: egui::Id, text: &mut String, hint: &str, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
+    let focused = ui.memory(|m| m.has_focus(id));
+    let edge = if focused { Stroke::new(1.5, accent()) } else { hairline() };
+    ui.painter().rect(rect, 8.0, BG, edge, StrokeKind::Inside);
+    paint_icon(ui.painter(), pos2(rect.left() + 16.0, rect.center().y), Icon::Search, MUTED);
+    let field = Rect::from_min_max(rect.min + vec2(30.0, 0.0), rect.max - vec2(30.0, 0.0));
+    let edit = egui::TextEdit::singleline(text)
+        .id(id)
+        .hint_text(egui::RichText::new(hint).color(MUTED))
+        .font(body(14.0))
+        .frame(egui::Frame::NONE)
+        .margin(egui::Margin::ZERO)
+        .align(egui::Align2::LEFT_CENTER);
+    ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(field)).add_sized(field.size(), edit);
+    if text.is_empty() {
+        return;
+    }
+    let close = Rect::from_min_max(pos2(rect.right() - 30.0, rect.top()), rect.max);
+    let r = ui.interact(close, id.with("clear"), Sense::click());
+    r.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Clear search"));
+    paint_icon(ui.painter(), close.center(), Icon::Close, if r.hovered() { TEXT } else { SECOND });
+    if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+        text.clear();
+    }
 }
 
 pub struct Fader<'a> {
@@ -286,9 +397,9 @@ pub fn chip(ui: &mut Ui, label: &str, width: f32, on: bool, set: bool, hint: &st
     let (rect, r) = ui.allocate_exact_size(vec2(width, 32.0), Sense::click());
     r.widget_info(|| WidgetInfo::selected(Role::Button, true, on, hint));
     let hot = ui.ctx().animate_bool(r.id, r.hovered());
-    let fill = if on { AMBER } else { mix(RAISED, HOVER, hot) };
+    let fill = if on { accent() } else { mix(RAISED, HOVER, hot) };
     ui.painter().rect(rect, 8.0, fill, hairline(), StrokeKind::Inside);
-    let color = if on { BG } else if set { AMBER } else { mix(SECOND, TEXT, hot) };
+    let color = if on { BG } else if set { accent() } else { mix(SECOND, TEXT, hot) };
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, body(14.0), color);
     focus_ring(ui, &r, rect, 8.0);
     r.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(hint)
@@ -340,7 +451,7 @@ impl Knob<'_> {
         };
         arc(-2.36, 2.36, Stroke::new(2.0, HOVER));
         if (*value - self.rest).abs() > span * 0.004 {
-            arc(angle(self.rest), angle(*value), Stroke::new(2.5, AMBER));
+            arc(angle(self.rest), angle(*value), Stroke::new(2.5, accent()));
         }
         p.line_segment([at(angle(self.rest), 20.0), at(angle(self.rest), 22.0)], Stroke::new(1.5, MUTED));
         p.circle(c, 13.0, mix(RAISED, HOVER, hot), Stroke::new(1.0, mix(HOVER, MUTED, 0.5)));
@@ -349,14 +460,14 @@ impl Knob<'_> {
         let font = if hot > 0.5 { mono(11.0) } else { body(12.0) };
         p.text(pos2(c.x, rect.top() + 48.0), Align2::CENTER_CENTER, text, font, mix(SECOND, TEXT, hot));
         if r.has_focus() {
-            p.circle_stroke(c, 23.0, Stroke::new(1.5, AMBER));
+            p.circle_stroke(c, 23.0, Stroke::new(1.5, accent()));
         }
         r.on_hover_cursor(CursorIcon::ResizeVertical);
         *value != old
     }
 }
 
-fn cap(p: &egui::Painter, c: Pos2, size: Vec2, hot: f32) {
+pub fn cap(p: &egui::Painter, c: Pos2, size: Vec2, hot: f32) {
     let rect = Rect::from_center_size(c, size);
     p.rect_filled(rect.translate(vec2(0.0, 2.0)), 4.0, Color32::from_black_alpha(110));
     p.rect(rect, 4.0, mix(Color32::from_rgb(208, 203, 194), TEXT, hot), Stroke::new(1.0, INK), StrokeKind::Inside);
@@ -444,7 +555,7 @@ pub fn led_meter(p: &egui::Painter, rect: Rect, level: [f32; 2]) {
             let y = rect.bottom() - step * (i + 1) as f32;
             let seg = Rect::from_min_size(pos2(rect.left() + (w + 2.0) * c as f32, y + 1.0), vec2(w, step - 2.0));
             let db = i as f32 / count as f32 * 45.0 - 42.0;
-            let on = if db >= -1.0 { RED } else if db >= -9.0 { AMBER } else { SECOND };
+            let on = if db >= -1.0 { RED } else if db >= -9.0 { accent() } else { SECOND };
             p.rect_filled(seg, 1.0, if (i as f32) < lit { on } else { RAISED });
         }
     }
@@ -472,7 +583,7 @@ pub fn waveform(p: &egui::Painter, rect: Rect, wave: &[[f32; 2]], progress: f32)
         }
     }
     let x = rect.left() + rect.width() * progress.clamp(0.0, 1.0);
-    p.line_segment([pos2(x, rect.top() - 2.0), pos2(x, rect.bottom() + 2.0)], Stroke::new(2.0, AMBER));
+    p.line_segment([pos2(x, rect.top() - 2.0), pos2(x, rect.bottom() + 2.0)], Stroke::new(2.0, accent()));
 }
 
 pub fn take_wheel(ui: &Ui) -> f32 {

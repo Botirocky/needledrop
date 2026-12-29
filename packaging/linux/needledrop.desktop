@@ -2,7 +2,7 @@
 Type=Application
 Name=Needledrop
 GenericName=Music Player
-Comment=Two-deck music player and mixing console
+Comment=Music player with playlists, equalizer and a two-deck mixer
 Exec=needledrop %F
 Icon=needledrop
 Terminal=false

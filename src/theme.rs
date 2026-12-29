@@ -1,4 +1,5 @@
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, FontId, Stroke};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 pub const BG: Color32 = Color32::from_rgb(20, 20, 21);
@@ -14,6 +15,22 @@ pub const FACE_EDGE: Color32 = Color32::from_rgb(206, 192, 162);
 pub const INK: Color32 = Color32::from_rgb(40, 35, 30);
 pub const RED: Color32 = Color32::from_rgb(178, 58, 40);
 pub const ERROR: Color32 = Color32::from_rgb(226, 130, 108);
+
+static ACCENT: AtomicU32 = AtomicU32::new(0);
+
+pub fn accent() -> Color32 {
+    match ACCENT.load(Ordering::Relaxed) {
+        0 => AMBER,
+        v => {
+            let [_, r, g, b] = v.to_be_bytes();
+            Color32::from_rgb(r, g, b)
+        }
+    }
+}
+
+pub fn set_accent(c: Color32) {
+    ACCENT.store(u32::from_be_bytes([255, c.r(), c.g(), c.b()]), Ordering::Relaxed);
+}
 
 pub fn hairline() -> Stroke {
     Stroke::new(1.0, Color32::from_rgba_unmultiplied(236, 232, 225, 22))
@@ -61,7 +78,14 @@ pub fn install(ctx: &egui::Context) {
         s.visuals.window_fill = RAISED;
         s.visuals.extreme_bg_color = BG;
         s.visuals.override_text_color = Some(TEXT);
-        s.visuals.selection.stroke = Stroke::new(1.0, AMBER);
+        s.visuals.selection.bg_fill = HOVER;
+        s.visuals.selection.stroke = Stroke::new(1.0, TEXT);
         s.visuals.widgets.inactive.bg_fill = HOVER;
+        for w in [&mut s.visuals.widgets.inactive, &mut s.visuals.widgets.hovered, &mut s.visuals.widgets.active, &mut s.visuals.widgets.open] {
+            w.corner_radius = 8.into();
+        }
+        s.visuals.menu_corner_radius = 10.into();
+        s.text_styles.insert(egui::TextStyle::Button, body(14.0));
+        s.text_styles.insert(egui::TextStyle::Body, body(14.0));
     });
 }
