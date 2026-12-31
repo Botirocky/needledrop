@@ -69,11 +69,21 @@ impl Needledrop {
             });
         });
         ui.add_space(8.0);
+        let width = ui.available_width();
+        let list = &mut self.lists[self.active];
+        let old = list.filter.clone();
+        search(ui, Id::unique("mixer filter"), &mut list.filter, "Search playlist", width);
+        if old != list.filter {
+            list.touch();
+        }
+        let shown = list.shown().to_vec();
+        ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new(&self.lists[self.active].name).font(body(13.0)).color(SECOND));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let n = self.lists[self.active].entries.len();
                 let text = match (self.reading, n) {
+                    (0, _) if shown.len() < n => format!("{} of {n}", shown.len()),
                     (0, 1) => "1 track".into(),
                     (0, _) => format!("{n} tracks"),
                     _ => "reading files".into(),
@@ -84,8 +94,12 @@ impl Needledrop {
         let (mut open, mut remove, mut cue, mut blend) = (None, None, None, None);
         let list = &self.lists[self.active];
         ui.spacing_mut().item_spacing.y = 4.0;
-        ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 48.0, list.entries.len(), |ui, range| {
-            for i in range {
+        if shown.is_empty() && !list.filter.is_empty() {
+            ui.add_space(24.0);
+            ui.vertical_centered(|ui| ui.label(RichText::new("No track matches").font(body(14.0)).color(SECOND)));
+        }
+        ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, 48.0, shown.len(), |ui, range| {
+            for &i in &shown[range] {
                 let t = &list.entries[i].track;
                 let i = list.entries[i].id;
                 let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());

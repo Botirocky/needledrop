@@ -1701,8 +1701,8 @@ impl Needledrop {
     fn keys(&mut self, ctx: &egui::Context) {
         let combo = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
         let player = self.saved.view == View::Player;
-        if player && combo(Modifiers::COMMAND, Key::F) {
-            let field = if self.saved.wall { "wall filter" } else { "playlist filter" };
+        if combo(Modifiers::COMMAND, Key::F) {
+            let field = if !player { "mixer filter" } else if self.saved.wall { "wall filter" } else { "playlist filter" };
             ctx.memory_mut(|m| m.request_focus(Id::unique(field)));
         }
         if combo(Modifiers::COMMAND, Key::K) {
@@ -2453,6 +2453,20 @@ mod tests {
         assert_eq!(library::read_all(vec![paths[1].clone()], &known)[0].title, "bbbbbbbbbbb");
         std::fs::remove_dir_all(dir).unwrap();
         std::fs::remove_dir_all(tube::home().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_mixer_playlist_can_be_searched() {
+        let (ctx, mut app, _) = setup(View::Mixer);
+        app.insert(0, None, ghosts(12));
+        frame(&ctx, &mut app, SIZE, vec![]);
+        let key = Event::Key { key: Key::F, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND };
+        ctx.input_mut(|i| i.events.push(key));
+        app.keys(&ctx);
+        frame(&ctx, &mut app, SIZE, vec![]);
+        frame(&ctx, &mut app, SIZE, vec![Event::Text("11".into())]);
+        assert_eq!(app.lists[0].filter, "11");
+        assert_eq!(app.lists[0].shown(), [11]);
     }
 
     #[test]
