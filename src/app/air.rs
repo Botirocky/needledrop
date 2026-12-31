@@ -46,6 +46,9 @@ impl Needledrop {
 
     pub fn halt(&mut self, d: usize) {
         let live = self.live(d);
+        if let Some(w) = &mut self.tube.waiting[d] {
+            w.1 = false;
+        }
         if let Some(on_air) = self.decks[d].on_air.as_mut().filter(|_| live) {
             on_air.ticket = 0;
             on_air.connecting = false;

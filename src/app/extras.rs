@@ -196,7 +196,7 @@ impl Needledrop {
             .iter()
             .filter(|e| self.note(&e.track).loud.is_none())
             .map(|e| e.track.path.clone())
-            .filter(|p| seen.insert(p.clone()))
+            .filter(|p| !crate::tube::missing(p) && seen.insert(p.clone()))
             .collect();
         self.saved.columns[2] = true;
         self.saved.columns[3] = true;

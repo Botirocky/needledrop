@@ -57,14 +57,18 @@ impl Needledrop {
             Tab::Radio => {
                 let width = ui.available_width();
                 let (row, _) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
-                for (i, (casting, name)) in [(false, "Radio"), (true, "Podcasts")].into_iter().enumerate() {
-                    let w = (width - 4.0) / 2.0;
+                for (i, (page, name)) in [(Online::Radio, "Radio"), (Online::Podcasts, "Podcasts"), (Online::YouTube, "YouTube")].into_iter().enumerate() {
+                    let w = (width - 8.0) / 3.0;
                     let at = Rect::from_min_size(row.min + vec2((w + 4.0) * i as f32, 0.0), vec2(w, 26.0));
-                    if pad(ui, at, Id::unique(("online", i)), name, false, self.saved.casting == casting, "").clicked() {
-                        self.saved.casting = casting;
+                    if pad(ui, at, Id::unique(("online", i)), name, false, self.saved.online == page, "").clicked() {
+                        self.saved.online = page;
                     }
                 }
-                if self.saved.casting { self.podcasts(ui) } else { self.radio(ui) }
+                match self.saved.online {
+                    Online::Radio => self.radio(ui),
+                    Online::Podcasts => self.podcasts(ui),
+                    Online::YouTube => self.youtube(ui),
+                }
             }
             Tab::Queue => self.up_next(ui),
             Tab::Playing => self.now_playing(ui),
@@ -105,6 +109,7 @@ impl Needledrop {
             let mut facts = match on_air {
                 Some(o) if self.playing(live) || o.connecting => vec![o.state().into(), o.station.about.clone()],
                 Some(o) => vec![o.station.about.clone()],
+                None if crate::tube::id_of(&track.path).is_some() => vec!["YouTube".into()],
                 None => vec![kind],
             };
             if track.bitrate > 0 {
@@ -198,6 +203,7 @@ impl Needledrop {
 
         let p = ui.painter().clone();
         let (title, under) = match &self.decks[live].track {
+            Some(t) if self.tube.waiting[live].is_some() => (t.title.clone(), "Loading from YouTube".into()),
             Some(t) => {
                 let parts: Vec<&str> = [&*t.artist, &*t.album].into_iter().filter(|s| !s.is_empty()).collect();
                 (t.title.clone(), parts.join(", "))

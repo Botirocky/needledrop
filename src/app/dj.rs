@@ -3,11 +3,12 @@ use crate::deck::{Stop, REEL_MINUTES};
 use std::f32::consts::TAU;
 
 pub const NAMES: [&str; 2] = ["A", "B"];
-pub const DECK: f32 = 288.0;
+pub const DECK: f32 = 324.0;
 const LOOPS: [f32; 8] = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
 const ROLLS: [f32; 8] = [0.0625, 0.125, 0.25, 0.375, 0.5, 0.75, 1.0, 2.0];
 const JUMPS: [f32; 8] = [-16.0, -8.0, -4.0, -1.0, 1.0, 4.0, 8.0, 16.0];
-pub const EFFECTS: [&str; 8] = ["No FX", "Flanger", "Phaser", "Gate", "Crush", "Tremolo", "Wah", "Robot"];
+pub const EFFECTS: [&str; 12] = ["No FX", "Flanger", "Phaser", "Gate", "Crush", "Tremolo", "Wah", "Robot", "Stutter", "Drive", "Riser", "Pump"];
+const TONES: [i32; 8] = [-5, -3, -2, 0, 2, 3, 5, 7];
 const EDITS: [(&str, &str); 8] = [
     ("In", "Start a loop here (I)"),
     ("Out", "End the loop here (O)"),
@@ -30,6 +31,8 @@ pub enum Pads {
     Roll,
     Jump,
     Edit,
+    Slice,
+    Keys,
 }
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -400,16 +403,16 @@ impl Needledrop {
         let right = Rect::from_min_max(pos2(inner.left() + side + GAP, body_top), pos2(inner.right(), body_top + 140.0));
         self.transport(ui, Rect::from_min_size(right.min, vec2(right.width(), 32.0)), d);
 
-        let tabs = [(Pads::Cues, "Cues"), (Pads::Loop, "Loop"), (Pads::Roll, "Roll"), (Pads::Jump, "Jump"), (Pads::Edit, "Edit")];
+        let tabs = [(Pads::Cues, "Cues"), (Pads::Loop, "Loop"), (Pads::Roll, "Roll"), (Pads::Jump, "Jump"), (Pads::Edit, "Edit"), (Pads::Slice, "Slice"), (Pads::Keys, "Keys")];
         let w = (right.width() - 12.0) / 4.0;
-        let t = (right.width() - 16.0) / 5.0;
+        let t = (right.width() - 24.0) / 7.0;
         for (i, (which, name)) in tabs.into_iter().enumerate() {
             let at = Rect::from_min_size(right.min + vec2((t + 4.0) * i as f32, 40.0), vec2(t, 24.0));
             let r = ui.interact(at, Id::unique(("pads", d, name)), Sense::click());
             let on = self.decks[d].pads == which;
             r.widget_info(|| WidgetInfo::selected(Role::Button, true, on, format!("Deck {} {name} pads", NAMES[d])));
             let hot = ui.ctx().animate_bool(r.id, r.hovered());
-            p.text(at.center(), Align2::CENTER_CENTER, name, body(13.0), if on { TEXT } else { mix(MUTED, TEXT, hot) });
+            p.text(at.center(), Align2::CENTER_CENTER, name, body(if t < 36.0 { 11.5 } else { 13.0 }), if on { TEXT } else { mix(MUTED, TEXT, hot) });
             let color = if on { accent() } else { HOVER };
             p.line_segment([at.left_bottom(), at.right_bottom()], Stroke::new(if on { 2.0 } else { 1.0 }, color));
             focus_ring(ui, &r, at, 4.0);
@@ -417,10 +420,19 @@ impl Needledrop {
                 self.decks[d].pads = which;
             }
         }
-        let mut rolling = None;
+        let (mut rolling, mut held) = (None, None);
+        if self.decks[d].slice.is_none() {
+            let step = self.beat(d) * 8.0;
+            let pos = self.position(d);
+            self.decks[d].window = self.grid(d).map_or((pos / step).floor() * step, |g| g.floor(pos, 8.0));
+        }
         for i in 0..8 {
             let at = right.min + vec2((w + 4.0) * (i % 4) as f32, 72.0 + 36.0 * (i / 4) as f32);
-            self.pad(ui, Rect::from_min_size(at, vec2(w, 32.0)), d, i, &mut rolling);
+            self.pad(ui, Rect::from_min_size(at, vec2(w, 32.0)), d, i, &mut rolling, &mut held);
+        }
+        if held != self.decks[d].slice {
+            self.decks[d].slice = held;
+            self.decks[d].chop = held.map(|i| (self.decks[d].window + i as f32 * self.beat(d), 1.0));
         }
         if rolling != self.decks[d].roll {
             if let Some(size) = rolling.filter(|_| self.decks[d].roll.is_none()) {
@@ -430,6 +442,7 @@ impl Needledrop {
         }
         let row = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 28.0), inner.max);
         self.tricks(ui, row, d);
+        self.stem_row(ui, row.translate(vec2(0.0, -36.0)), d);
     }
 
     fn deck_head(&mut self, ui: &mut Ui, inner: Rect, d: usize) {
@@ -582,7 +595,7 @@ impl Needledrop {
         });
     }
 
-    fn pad(&mut self, ui: &mut Ui, rect: Rect, d: usize, i: usize, rolling: &mut Option<f32>) {
+    fn pad(&mut self, ui: &mut Ui, rect: Rect, d: usize, i: usize, rolling: &mut Option<f32>, held: &mut Option<usize>) {
         let deck = &self.decks[d];
         let loaded = deck.track.is_some();
         let blank = loaded && !deck.track.as_ref().is_some_and(|t| t.live()) && deck.cues.iter().all(|c| c.is_none());
@@ -602,6 +615,11 @@ impl Needledrop {
             Pads::Edit => {
                 let label = if i == 1 && deck.looping { format!("{}", (deck.loop_size * 100.0).round() / 100.0) } else { EDITS[i].0.into() };
                 (label, i == 1 && deck.looping, false, EDITS[i].1)
+            }
+            Pads::Slice => (format!("{}", i + 1), deck.slice == Some(i), false, "Hold to repeat this beat out of the current eight, then carry on in time"),
+            Pads::Keys => {
+                let hint = "Play from the first hot cue in this key, in semitones";
+                (format!("{:+}", TONES[i]).replace('-', "−").replace("+0", "0"), deck.pitch == TONES[i], false, hint)
             }
             Pads::Jump => (format!("{:+}", JUMPS[i]).replace('-', "−"), false, false, "Jump this many beats"),
         };
@@ -625,6 +643,11 @@ impl Needledrop {
             }
             Pads::Loop if r.clicked() => self.toggle_loop(d, LOOPS[i]),
             Pads::Roll if r.is_pointer_button_down_on() => *rolling = Some(ROLLS[i]),
+            Pads::Slice if r.is_pointer_button_down_on() => *held = Some(i),
+            Pads::Keys if r.clicked() => {
+                self.decks[d].pitch = TONES[i];
+                self.seek(d, self.decks[d].cues[0].unwrap_or(self.decks[d].home));
+            }
             Pads::Jump if r.clicked() => self.beat_jump(d, JUMPS[i]),
             Pads::Edit if r.clicked() => self.edit_loop(d, i),
             _ => {}
@@ -637,6 +660,7 @@ impl Needledrop {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let ready = self.scratchable(d);
+                let mut fit = false;
                 let deck = &mut self.decks[d];
                 let name = |long, short| if roomy { long } else { short };
                 let size = |long, short| if roomy { long } else { short };
@@ -670,11 +694,14 @@ impl Needledrop {
                     deck.pitch = (deck.pitch - 1).max(-6);
                 }
                 let text = if deck.pitch == 0 { "Key".into() } else { format!("Key {:+}", deck.pitch).replace('-', "−") };
-                if chip(ui, &text, 56.0, false, deck.pitch != 0, "Shift the key, click to reset").clicked() {
-                    deck.pitch = 0;
+                if chip(ui, &text, 56.0, false, deck.pitch != 0, "Click to fit the key of the other deck, click again to reset").clicked() {
+                    if deck.pitch == 0 { fit = true } else { deck.pitch = 0 }
                 }
                 if chip(ui, "+", 26.0, false, false, "Key up a semitone").clicked() {
                     deck.pitch = (deck.pitch + 1).min(6);
+                }
+                if fit {
+                    self.match_key(d);
                 }
             });
         });

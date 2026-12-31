@@ -1,6 +1,6 @@
 # Needledrop
 
-A music player for Linux and Windows, written in Rust. Your collection sits on the left, your playlists on the right, and a ten-band equalizer is one key away. A two-deck mixer is built in for when you want to blend tracks yourself.
+A music player for Linux and Windows, written in Rust. Your collection sits on the left, your playlists on the right, and a ten-band equalizer is one key away. A two-deck mixer is built in, and it can take a song apart into vocals, drums, bass, guitar, piano and the rest.
 
 ![Needledrop player with lyrics, ratings, tempo and key](docs/needledrop.png)
 
@@ -71,6 +71,15 @@ curl -fsSL https://github.com/Botirocky/needledrop/releases/latest/download/inst
 - The address holds a secret key, and one click replaces it. The connection is plain http, so use it on a network you trust
 - It is off until you turn it on
 
+**YouTube**
+
+- Paste the address of a video or a whole playlist under Online, YouTube, or search by title and artist
+- A track starts after a few seconds, and the next one is fetched while you listen
+- YouTube tracks behave like any other: equalizer, lyrics, tempo and key, both decks and stems
+- The newest 2 GB of played tracks stay in a cache, so they start at once next time
+- It uses [yt-dlp](https://github.com/yt-dlp/yt-dlp). If you do not have it, one click downloads it from its GitHub page, and the same button updates it when YouTube changes something
+- Live streams cannot be played. Check that what you play is fine under YouTube's terms and the law where you live
+
 **Radio and podcasts**
 
 ![Online tab with a radio station playing](docs/radio.png)
@@ -86,6 +95,19 @@ curl -fsSL https://github.com/Botirocky/needledrop/releases/latest/download/inst
 - 18 presets, plus your own
 - Seven analyzers: blocks, bars, turbine, level meter, oscilloscope, spectrogram and stereo field
 
+**Stems**
+
+![The vocals of one deck over the music of the other](docs/stems.png)
+
+- Split any track into vocals, drums, bass, guitar, piano and other, then mute, solo or set the level of each one while it plays
+- One click for acapella, instrumental or only drums and bass
+- Vocals of one deck over the music of the other, in time
+- Send only one part through the effect, echo and reverb
+- Save the stems and an instrumental as FLAC, or split a whole playlist ahead of time
+- Splitting starts where you are listening and runs on your own computer. On a fast one it takes about half the playing time and 1 GB of memory. Finished tracks are kept, up to 6 GB
+- The first use downloads about 155 MB: the [HT-Demucs](https://github.com/facebookresearch/demucs) model from Hugging Face and [ONNX Runtime](https://onnxruntime.ai) from PyPI
+- Works on 64-bit Intel and AMD computers, with tracks up to 15 minutes
+
 **Mixer**
 
 ![Two decks playing in the mixer](docs/mixer.png)
@@ -95,12 +117,15 @@ curl -fsSL https://github.com/Botirocky/needledrop/releases/latest/download/inst
 - Key detection, key lock and key shift by semitones
 - Eight pads per deck for hot cues, loops from ¼ to 32 beats, loop rolls, beat jumps, and loops you set and resize by hand. Hot cues are remembered for each track, and Auto sets them where the music changes
 - Channel strips with three-band EQ and kill buttons, filter, echo, reverb, pan and fader
-- Beat-synced flanger, phaser, gate, crusher, tremolo, wah and robot voice
+- Beat-synced flanger, phaser, gate, crusher, tremolo, wah, robot voice, stutter, drive, riser and pump
 - Vocal cut for stereo recordings
+- Slice pads that repeat one of the current eight beats while held, and pads that play a cue point in other keys
+- Touch pads: filter sideways, echo up, reverb down
+- The same track on both decks with one key, and a key button that fits the other deck
 - Eight-pad sampler with built-in sounds, your own files, or beats grabbed from a deck, and talkover
 - Headphone cueing on a second sound card, or through a DJ splitter cable
 - MIDI controllers: press Learn in Settings, then move the knob you want to use. Knobs take over softly, so nothing jumps
-- Mixes that line up tempo and beats by themselves, in five styles: fade, bass swap, filter, echo out and cut
+- Mixes that line up tempo and beats by themselves, in eight styles: fade, bass swap, filter, echo out, cut, stem swap, loop roll and spinback
 - Automatic gain
 - Crossfader with smooth and sharp curves, automatic mixing, VU meters, compressor, stereo width
 - Recording to FLAC or WAV, with a cue sheet of the tracks you played
@@ -115,6 +140,9 @@ Needledrop goes online only when you ask it to:
 
 - Find lyrics online sends the title, artist, album and length of that track to lrclib.net
 - Find cover online sends the artist, album and title to the iTunes catalogue
+- YouTube search sends your search words to YouTube, and playing a track or a playlist connects to YouTube
+- Getting stem separation connects to huggingface.co and pypi.org. Your music is never uploaded
+- Getting the YouTube helper connects to github.com
 - Station search sends your search words to radio-browser.info, and playing a station connects to that station
 - Podcast search sends your search words to the Apple Podcasts directory. Opening a podcast or an episode connects to the server that hosts it
 
@@ -154,6 +182,9 @@ In the mixer:
 | F1 to F8 | Play a sample |
 | T | Talkover on, off |
 | K | Key lock on, off |
+| V | Vocals on, off |
+| Ctrl+1 to 6 | Vocals, drums, bass, guitar, piano, other on, off |
+| D | The same track on the other deck |
 | , . | Hold to nudge back, forward |
 
 ## Build from source

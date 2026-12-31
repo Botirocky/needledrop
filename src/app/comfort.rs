@@ -163,7 +163,7 @@ impl Needledrop {
         let (id, all): (u64, Vec<(u64, PathBuf)>) = (list.id, list.entries.iter().map(|e| (e.id, e.track.path.clone())).collect());
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            let gone = all.into_iter().filter(|(_, p)| p.try_exists().is_ok_and(|there| !there)).map(|e| e.0).collect();
+            let gone = all.into_iter().filter(|(_, p)| crate::tube::id_of(p).is_none() && p.try_exists().is_ok_and(|there| !there)).map(|e| e.0).collect();
             let _ = tx.send(Msg::Gone(id, gone));
             ctx.request_repaint();
         });
@@ -181,7 +181,7 @@ impl Needledrop {
 
     pub fn copy_files(&self, ctx: &egui::Context, picked: bool) {
         let list = &self.lists[self.active];
-        let chosen = list.entries.iter().filter(|e| !picked || list.selected.contains(&e.id));
+        let chosen = list.entries.iter().filter(|e| (!picked || list.selected.contains(&e.id)) && crate::tube::id_of(&e.track.path).is_none());
         let tracks: Vec<Arc<Track>> = chosen.map(|e| e.track.clone()).collect();
         if tracks.is_empty() {
             return;

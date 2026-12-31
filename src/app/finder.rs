@@ -6,7 +6,18 @@ const SHOWN: usize = 9;
 
 type Run = fn(&mut Needledrop, &egui::Context);
 
-const COMMANDS: [(&str, &str, Run); 40] = [
+const COMMANDS: [(&str, &str, Run); 45] = [
+    ("Stems: vocals, drums, bass, guitar, piano, other", "", |a, _| {
+        a.show_view(View::Mixer);
+        a.saved.desk = Desk::Stems;
+    }),
+    ("Get stem separation", "", |a, c| a.install_stems(c)),
+    ("Split the whole playlist into stems", "", |a, c| a.split_ahead(c)),
+    ("Play the same track on both decks", "D", |a, c| {
+        if a.saved.view == View::Mixer {
+            a.double(c);
+        }
+    }),
     ("Play or pause", "Space", |a, c| a.toggle_live(c)),
     ("Next track", "N", |a, c| a.next(c, false)),
     ("Previous track", "P", |a, c| a.previous(c)),
@@ -22,8 +33,9 @@ const COMMANDS: [(&str, &str, Run); 40] = [
     ("Mini player", "Ctrl+M", |a, c| a.set_mini(c, a.mini.is_none())),
     ("Repeat a part: start, end, off", "A", |a, _| a.mark_part()),
     ("Normal speed", "", |a, _| a.pace = 1.0),
-    ("Radio stations", "", |a, _| (a.saved.tab, a.saved.casting) = (Tab::Radio, false)),
-    ("Podcasts", "", |a, _| (a.saved.tab, a.saved.casting) = (Tab::Radio, true)),
+    ("Radio stations", "", |a, _| (a.saved.tab, a.saved.online) = (Tab::Radio, Online::Radio)),
+    ("Podcasts", "", |a, _| (a.saved.tab, a.saved.online) = (Tab::Radio, Online::Podcasts)),
+    ("YouTube: play a track or a playlist", "", |a, _| (a.saved.tab, a.saved.online) = (Tab::Radio, Online::YouTube)),
     ("Queue", "", |a, _| a.saved.tab = Tab::Queue),
     ("Cover and lyrics", "", |a, _| a.saved.tab = Tab::Playing),
     ("Collection", "", |a, _| a.saved.tab = Tab::Collection),

@@ -63,27 +63,13 @@ impl Needledrop {
                 let idle = !self.playing(0) && !self.playing(1);
                 let title = track.title.clone();
                 if idle {
-                    self.play_episode(ctx, track);
+                    self.play_in(ctx, "Podcasts", track);
                 } else {
                     self.notice = Some(format!("{title} is ready in Podcasts"));
                 }
             }
             Err(e) if !stopped => self.error = Some(e),
             Err(_) => {}
-        }
-    }
-
-    fn play_episode(&mut self, ctx: &egui::Context, track: Arc<Track>) {
-        let list = self.lists.iter().position(|l| l.name == "Podcasts").unwrap_or_else(|| {
-            let id = self.id();
-            self.lists.push(Playlist::new(id, "Podcasts".into()));
-            self.lists.len() - 1
-        });
-        let there = self.lists[list].entries.iter().find(|e| e.track.path == track.path).map(|e| e.id);
-        if let Some(id) = there.or_else(|| self.insert(list, None, vec![track])) {
-            self.active = list;
-            self.reveal = Some(id);
-            self.play_entry(ctx, id);
         }
     }
 
@@ -246,7 +232,7 @@ impl Needledrop {
         });
         if let Some(i) = start {
             if self.casts.here.contains(&episodes[i].url) {
-                self.play_episode(&ctx, Arc::new(Track::read(episodes[i].file(&home, &show))));
+                self.play_in(&ctx, "Podcasts", Arc::new(Track::read(episodes[i].file(&home, &show))));
             } else {
                 self.fetch_episode(&ctx, &episodes[i]);
             }
@@ -267,7 +253,7 @@ impl Needledrop {
         }
     }
 
-    fn cast_row(&self, ui: &mut Ui, id: (&str, &str), title: &str, under: &str, tool: Option<(Icon, &str)>, on: bool) -> Option<bool> {
+    pub fn cast_row(&self, ui: &mut Ui, id: (&str, &str), title: &str, under: &str, tool: Option<(Icon, &str)>, on: bool) -> Option<bool> {
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
         if !ui.is_rect_visible(rect) {
             return None;

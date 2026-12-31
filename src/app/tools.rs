@@ -43,6 +43,9 @@ const KEYS: [(&str, &[(&str, &str)]); 2] = [
             ("L", "Loop on, off"),
             ("I, O", "Loop in, loop out"),
             ("F1 to F8", "Play a sample"),
+            ("V", "Vocals on, off"),
+            ("Ctrl+1 to 6", "Vocals, drums, bass, guitar, piano, other on, off"),
+            ("D", "Play the same track on both decks"),
             ("T", "Talkover on, off"),
             ("K", "Key lock on, off"),
             (", .", "Hold to nudge back, forward"),
@@ -58,15 +61,21 @@ pub enum Blend {
     Filter,
     Echo,
     Cut,
+    Stems,
+    Roll,
+    Spin,
     Random,
 }
 
-pub const BLENDS: [(Blend, &str, &str); 6] = [
+pub const BLENDS: [(Blend, &str, &str); 9] = [
     (Blend::Fade, "Fade", "One track fades into the other"),
     (Blend::Bass, "Bass swap", "Both play together, and the bass changes over in the middle"),
     (Blend::Filter, "Filter", "The old track thins out while the new one opens up"),
     (Blend::Echo, "Echo out", "The old track ends in an echo"),
     (Blend::Cut, "Cut", "A hard cut in the middle"),
+    (Blend::Stems, "Stem swap", "Drums, bass, vocals and melody change over one by one. Needs both tracks split, otherwise it is a bass swap"),
+    (Blend::Roll, "Loop roll", "The old track loops shorter and shorter, then the new one drops"),
+    (Blend::Spin, "Spinback", "The old record is thrown back and the new one takes over"),
     (Blend::Random, "Random", "A different style every time"),
 ];
 
@@ -77,11 +86,16 @@ pub struct Shade {
     pub filter: f32,
     pub echo: f32,
     pub bass: bool,
+    pub parts: [f32; PARTS],
+}
+
+pub fn roll_out(t: f32) -> Option<f32> {
+    [(0.2, 4.0), (0.36, 2.0), (0.46, 1.0), (0.54, 0.5), (0.6, 0.25)].into_iter().find(|s| t < s.0).map(|s| s.1)
 }
 
 pub fn shades(style: Blend, t: f32) -> [Shade; 2] {
     let fade = crossfade(t, false);
-    let plain = |cross| Shade { cross, dry: 1.0, filter: 0.0, echo: 0.0, bass: true };
+    let plain = |cross| Shade { cross, dry: 1.0, filter: 0.0, echo: 0.0, bass: true, parts: [1.0; PARTS] };
     let (out, new) = (plain(fade[0]), plain(fade[1]));
     let on = |v: bool| if v { 1.0 } else { 0.0 };
     match style {
@@ -95,6 +109,19 @@ pub fn shades(style: Blend, t: f32) -> [Shade; 2] {
             Shade { cross: (t * 2.0).min(1.0), ..new },
         ],
         Blend::Cut => [Shade { cross: on(t < 0.5), ..out }, Shade { cross: on(t >= 0.5), ..new }],
+        Blend::Stems => {
+            const TURNS: [f32; PARTS] = [0.5, 0.2, 0.4, 0.75, 0.75, 0.75];
+            let share = TURNS.map(|at| ((t - at) / 0.12 + 0.5).clamp(0.0, 1.0));
+            [
+                Shade { cross: ((1.0 - t) * 10.0).min(1.0), parts: share.map(|s| 1.0 - s), ..out },
+                Shade { cross: (t * 10.0).min(1.0), parts: share, ..new },
+            ]
+        }
+        Blend::Roll => [
+            Shade { cross: on(t < 0.6), filter: (t / 0.6).min(1.0) * 0.5, ..out },
+            Shade { cross: if t < 0.6 { t * 0.7 } else { 1.0 }, bass: t >= 0.6, ..new },
+        ],
+        Blend::Spin => [Shade { cross: on(t < 0.7), ..out }, Shade { cross: ((t - 0.55) * 10.0).clamp(0.0, 1.0), ..new }],
         Blend::Fade | Blend::Random => [out, new],
     }
 }

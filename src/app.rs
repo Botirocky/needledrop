@@ -36,12 +36,15 @@ mod extras;
 mod finder;
 mod link;
 mod mixer;
+mod parts;
 mod player;
 mod rig;
 mod table;
 mod tools;
+mod tube;
 mod wall;
 
+pub use air::credits;
 use air::{OnAir, Radio};
 use collection::{By, Shelf};
 use dj::{Marks, Pads, PERIODS};
@@ -50,8 +53,11 @@ use extras::Editor;
 use finder::Finder;
 use link::Link;
 use mixer::eq_db;
+use parts::Crew;
 use rig::Rig;
+use crate::stems::PARTS;
 use tools::{shades, Blend, Rule, Tape};
+use tube::Tube;
 use wall::{Hang, Wall};
 
 const PRELOAD: f32 = 8.0;
@@ -78,8 +84,17 @@ enum Tab {
 }
 
 #[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+enum Online {
+    Radio,
+    Podcasts,
+    YouTube,
+}
+
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Desk {
     Waves,
+    Stems,
+    Touch,
     Equalizer,
     Sampler,
 }
@@ -140,10 +155,12 @@ struct Saved {
     alarm_text: String,
     wall: bool,
     hang: Hang,
-    casting: bool,
+    online: Online,
+    tubes: Vec<Track>,
     podcasts: Vec<Show>,
     phone: bool,
     phone_key: String,
+    stems: bool,
 }
 
 impl Default for Saved {
@@ -202,10 +219,12 @@ impl Default for Saved {
             alarm_text: "07:00".into(),
             wall: false,
             hang: Hang::Artist,
-            casting: false,
+            online: Online::Radio,
+            tubes: Vec::new(),
             podcasts: Vec::new(),
             phone: false,
             phone_key: String::new(),
+            stems: false,
         }
     }
 }
@@ -245,6 +264,11 @@ enum Msg {
     Shows(Result<Vec<Show>, String>),
     Feed(String, Result<(Show, Vec<Episode>), String>),
     Episode(String, Result<Arc<Track>, String>),
+    Stems(crate::stems::News),
+    Installed(Result<(), String>),
+    Tube(crate::tube::Ask, Result<crate::tube::Found, String>),
+    Fetched(PathBuf, Result<(), String>),
+    Helper(Result<(), String>),
     Failed(String),
 }
 
@@ -303,6 +327,13 @@ struct Deck {
     mute: bool,
     speed: f32,
     meter: [f32; 2],
+    parts: [f32; PARTS],
+    off: [bool; PARTS],
+    aim: usize,
+    touch: Option<(f32, f32)>,
+    chop: Option<(f32, f32)>,
+    slice: Option<usize>,
+    window: f32,
 }
 
 impl Default for Deck {
@@ -362,6 +393,13 @@ impl Default for Deck {
             mute: false,
             speed: 1.0,
             meter: [0.0; 2],
+            parts: [1.0; PARTS],
+            off: [false; PARTS],
+            aim: 0,
+            touch: None,
+            chop: None,
+            slice: None,
+            window: 0.0,
         }
     }
 }
@@ -371,6 +409,8 @@ struct Mix {
     t: f32,
     matched: bool,
     style: Blend,
+    from: f32,
+    fired: bool,
 }
 
 struct Preload {
@@ -428,6 +468,7 @@ pub struct Needledrop {
     ledger: Ledger,
     midi: Midi,
     rig: Rig,
+    crew: Crew,
     editor: Option<Editor>,
     talk: bool,
     stage: bool,
@@ -447,6 +488,7 @@ pub struct Needledrop {
     finder: Option<Finder>,
     wall: Wall,
     casts: Casts,
+    tube: Tube,
     link: Link,
     room_open: bool,
     karaoke: bool,
@@ -605,6 +647,7 @@ impl Needledrop {
             ledger: Ledger::default(),
             midi: Midi::new(),
             rig: Rig::default(),
+            crew: Crew::default(),
             editor: None,
             talk: false,
             stage: false,
@@ -624,6 +667,7 @@ impl Needledrop {
             finder: None,
             wall: Wall::default(),
             casts: Casts::default(),
+            tube: Tube::default(),
             link: Link::default(),
             room_open: false,
             karaoke: false,
@@ -661,6 +705,7 @@ impl Needledrop {
         self.shelf.scanning = true;
         let lists: Vec<Vec<PathBuf>> = self.saved.lists.iter().map(|l| l.1.clone()).collect();
         let folders = self.saved.folders.clone().unwrap_or_default();
+        let tubes = self.saved.tubes.clone();
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
             let send = |msg| {
@@ -673,7 +718,7 @@ impl Needledrop {
                 .map(|v| v.into_iter().map(Arc::new).collect())
                 .unwrap_or_default();
             send(Msg::Collection(cached.clone(), false));
-            let known = cached.into_iter().map(|t| (t.path.clone(), t)).collect();
+            let known = cached.into_iter().chain(tubes.into_iter().map(Arc::new)).map(|t| (t.path.clone(), t)).collect();
             send(Msg::Restored(lists.into_iter().map(|paths| library::read_all(paths, &known)).collect()));
             if !args.is_empty() {
                 send(Msg::Add(args));
@@ -744,7 +789,11 @@ impl Needledrop {
     fn export(&self, ctx: &egui::Context, list: usize) {
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         let name = self.lists[list].name.replace(['/', '\\'], "-");
-        let tracks: Vec<Arc<Track>> = self.lists[list].entries.iter().map(|e| e.track.clone()).collect();
+        let outside = |t: &Arc<Track>| match crate::tube::id_of(&t.path) {
+            Some(id) => Arc::new(Track { path: crate::tube::address(id).into(), ..(**t).clone() }),
+            None => t.clone(),
+        };
+        let tracks: Vec<Arc<Track>> = self.lists[list].entries.iter().map(|e| outside(&e.track)).collect();
         std::thread::spawn(move || {
             let dialog = rfd::FileDialog::new().set_title("Save playlist").add_filter("Playlist", &["m3u8"]);
             let Some(path) = dialog.set_file_name(format!("{name}.m3u8")).save_file() else { return };
@@ -796,6 +845,11 @@ impl Needledrop {
                 Msg::Add(paths) => self.add(ctx, paths),
                 Msg::Notice(text) => self.notice = Some(text),
                 Msg::Failed(text) => self.error = Some(text),
+                Msg::Stems(news) => self.stem_news(news),
+                Msg::Installed(done) => self.stems_installed(done),
+                Msg::Tube(ask, found) => self.tube_found(ctx, ask, found),
+                Msg::Fetched(path, done) => self.fetched(ctx, path, done),
+                Msg::Helper(done) => self.helper_here(done),
                 Msg::Gone(list, gone) => self.missing_found(list, gone),
                 Msg::Shows(found) => self.shows_found(found),
                 Msg::Feed(url, feed) => self.feed_read(url, feed),
@@ -946,6 +1000,10 @@ impl Needledrop {
             self.preload = None;
         }
         self.bookmark(d);
+        self.tube.waiting[d] = None;
+        if crate::tube::missing(&track.path) {
+            return self.await_tube(ctx, d, track, play);
+        }
         self.settle(ctx, d, track.clone());
         self.decks[d].cued = !play;
         if track.live() {
@@ -961,7 +1019,7 @@ impl Needledrop {
         if let Some(engine) = &mut self.engine {
             match engine.load(d, &track.path, gain, play) {
                 Ok(length) => {
-                    if let Some(length) = length.filter(|_| self.decks[d].duration <= 0.0) {
+                    if let Some(length) = length.filter(|_| self.decks[d].duration <= 0.0 || crate::tube::id_of(&track.path).is_some()) {
                         self.decks[d].duration = length.as_secs_f32();
                     }
                 }
@@ -981,7 +1039,8 @@ impl Needledrop {
 
     fn settle(&mut self, ctx: &egui::Context, d: usize, track: Arc<Track>) {
         let live = track.live();
-        if !live && !self.analyses.contains_key(&track.path) {
+        let here = !live && !crate::tube::missing(&track.path);
+        if here && !self.analyses.contains_key(&track.path) {
             self.analyses.insert(track.path.clone(), None);
             let (tx, ctx, path) = (self.tx.clone(), ctx.clone(), track.path.clone());
             std::thread::spawn(move || {
@@ -990,7 +1049,7 @@ impl Needledrop {
                 ctx.request_repaint();
             });
         }
-        if !live {
+        if here {
             self.look_inside(ctx, track.path.clone());
         }
         if d == self.live {
@@ -1016,6 +1075,10 @@ impl Needledrop {
         deck.reverse = false;
         deck.hold = None;
         deck.taps.clear();
+        deck.parts = [1.0; PARTS];
+        deck.off = [false; PARTS];
+        deck.chop = None;
+        deck.slice = None;
         deck.shown = 0.0;
         deck.wound = false;
         deck.seeking = None;
@@ -1172,6 +1235,9 @@ impl Needledrop {
             }
             return;
         }
+        if self.toggle_tube(ctx, d) {
+            return;
+        }
         if std::mem::take(&mut self.decks[d].preview) {
             self.live = d;
             return;
@@ -1206,6 +1272,9 @@ impl Needledrop {
         if self.mix.is_some() {
             return;
         }
+        if self.tube.waiting[to].is_some() {
+            return;
+        }
         self.replan();
         let cued = self.saved.view == View::Mixer && self.decks[to].cued;
         if self.decks[to].track.is_some() && (cued || self.playing(to)) {
@@ -1215,6 +1284,9 @@ impl Needledrop {
             self.decks[to].cued = false;
         } else {
             let Some(id) = self.upcoming(auto) else { return };
+            if self.not_here_yet(ctx, id, auto) {
+                return;
+            }
             self.history.extend(self.decks[self.live].entry);
             if !self.open(ctx, to, id, true) {
                 return;
@@ -1222,10 +1294,12 @@ impl Needledrop {
         }
         self.cross = self.live as f32;
         let style = match self.saved.blend {
-            Blend::Random => [Blend::Fade, Blend::Bass, Blend::Filter, Blend::Echo, Blend::Cut][self.random(5)],
+            Blend::Random => [Blend::Fade, Blend::Bass, Blend::Filter, Blend::Echo, Blend::Cut, Blend::Roll, Blend::Spin][self.random(7)],
+            Blend::Stems if !self.parted(0) || !self.parted(1) => Blend::Bass,
             style => style,
         };
-        self.mix = Some(Mix { to, t: 0.0, matched: false, style });
+        let from = self.grid(self.live).map_or(self.position(self.live), |g| g.floor(self.position(self.live), 1.0));
+        self.mix = Some(Mix { to, t: 0.0, matched: false, style, from, fired: false });
     }
 
     fn gains(&self) -> [f32; 2] {
@@ -1255,6 +1329,8 @@ impl Needledrop {
                 deck.sync = false;
                 deck.easing = false;
                 deck.preview = false;
+                deck.chop = None;
+                deck.touch = None;
             }
         } else {
             self.cross = 0.5;
@@ -1440,14 +1516,18 @@ impl Needledrop {
             let beat = self.beat(d);
             let eq = |v: f32, killed: bool| if killed { -48.0 } else { eq_db(v) };
             let (loop_start, loop_beats) = match deck.roll {
+                _ if deck.chop.is_some() => deck.chop.unwrap(),
                 Some(size) => (own.roll_from, size),
                 None if own.looping => (own.loop_from, own.loop_size),
                 None => (0.0, 0.0),
             };
             let on = |v: bool| if v { 1.0 } else { 0.0 };
             e.decks[d].hold(deck.hold);
-            let shade = shade[d].unwrap_or(tools::Shade { cross: cross[d], dry: 1.0, filter: 0.0, echo: 0.0, bass: true });
-            let filter = if shade.filter == 0.0 { deck.filter } else { shade.filter };
+            let shade = shade[d].unwrap_or(tools::Shade { cross: cross[d], dry: 1.0, filter: 0.0, echo: 0.0, bass: true, parts: [1.0; PARTS] });
+            let (across, up) = deck.touch.unwrap_or((0.0, 0.0));
+            let filter = if shade.filter != 0.0 { shade.filter } else if across.abs() > 0.06 { across } else { deck.filter };
+            let levels = if mixing { self.part_levels(d, shade.parts) } else { [1.0; PARTS] };
+            e.decks[d].part(levels, std::array::from_fn(|p| if deck.aim == 0 || deck.aim == p + 1 { 1.0 } else { 0.0 }));
             let mute = if deck.mute { 0.0 } else { 1.0 };
             for (param, value) in [
                 (Param::Trim, 10f32.powf(deck.trim / 20.0) * shade.dry),
@@ -1455,8 +1535,8 @@ impl Needledrop {
                 (Param::Mid, eq(deck.mid, deck.kills[1])),
                 (Param::Low, eq(deck.low, deck.kills[2] || !shade.bass)),
                 (Param::Filter, filter),
-                (Param::Echo, deck.echo.max(shade.echo)),
-                (Param::Reverb, deck.reverb),
+                (Param::Echo, deck.echo.max(shade.echo).max(up)),
+                (Param::Reverb, deck.reverb.max(-up)),
                 (Param::Pan, deck.pan),
                 (Param::Fader, deck.fader * deck.fader * mute),
                 (Param::Cross, shade.cross),
@@ -1465,7 +1545,8 @@ impl Needledrop {
                 (Param::LoopStart, loop_start),
                 (Param::Loop, beat * loop_beats),
                 (Param::Reverse, on(deck.reverse)),
-                (Param::Slip, on(deck.slip || deck.roll.is_some())),
+                (Param::Slip, on(deck.slip || deck.roll.is_some() || deck.chop.is_some())),
+                (Param::Snap, on(deck.chop.is_some())),
                 (Param::Bend, deck.bend),
                 (Param::KeyLock, on(deck.lock || player)),
                 (Param::Pitch, 2f32.powf(deck.pitch as f32 / 12.0)),
@@ -1485,6 +1566,7 @@ impl Needledrop {
     fn advance(&mut self, ctx: &egui::Context, dt: f32) {
         self.listen_in();
         self.keep_going();
+        self.tube_ahead(ctx);
         self.follow(ctx);
         self.skip_silence(ctx);
         self.repeat_part();
@@ -1494,6 +1576,8 @@ impl Needledrop {
             self.wind(ctx, d);
             self.count_play(d);
         }
+        self.split_decks(ctx);
+        self.prepare_next(ctx);
         self.doze(ctx);
         self.rouse(ctx);
         self.match_mix();
@@ -1513,18 +1597,27 @@ impl Needledrop {
         if let Some(mix) = &mut self.mix {
             mix.t += dt / self.saved.mix_secs.max(0.5);
             let (to, t, matched) = (mix.to, mix.t.min(1.0), mix.matched);
+            let spin = mix.style == Blend::Spin && t >= 0.5 && !std::mem::replace(&mut mix.fired, t >= 0.5);
+            let (rolling, from) = (mix.style == Blend::Roll, mix.from);
+            if spin && let Some(e) = &self.engine {
+                e.stop(live, crate::deck::Stop::Spinback);
+            }
+            if rolling {
+                self.decks[live].chop = tools::roll_out(t).map(|size| (from, size));
+            }
             self.cross = if to == 1 { t } else { 1.0 - t };
             if t >= 1.0 {
                 self.halt(live);
                 self.live = to;
                 self.mix = None;
                 self.preload = None;
+                self.decks[live].chop = None;
                 if matched {
                     self.decks[to].sync = false;
                     self.decks[to].easing = true;
                 }
             }
-        } else if finished(self, live) {
+        } else if finished(self, live) && self.tube.waiting[live].is_none() {
             if self.playing(1 - live) {
                 self.live = 1 - live;
                 self.preload = None;
@@ -1693,6 +1786,17 @@ impl Needledrop {
         if hit(Key::T) {
             self.talk = !self.talk;
         }
+        if hit(Key::V) {
+            self.flip_part(live, crate::stems::VOCALS);
+        }
+        if hit(Key::D) {
+            self.double(ctx);
+        }
+        for (p, key) in [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6].into_iter().enumerate() {
+            if combo(Modifiers::COMMAND, key) {
+                self.flip_part(live, p);
+            }
+        }
         if hit(Key::I) {
             self.loop_in(live);
         }
@@ -1827,6 +1931,7 @@ impl eframe::App for Needledrop {
         if !self.restoring {
             let paths = |l: &Playlist| l.entries.iter().map(|e| e.track.path.clone()).collect();
             self.saved.lists = self.lists.iter().map(|l| (l.name.clone(), paths(l))).collect();
+            self.saved.tubes = self.tubes();
             self.saved.active = self.active;
             self.saved.at = self.decks[self.live].entry.and_then(|id| self.find(id));
             self.saved.resume = self.position(self.live);
@@ -1954,7 +2059,7 @@ mod tests {
             app.saved.stations = vec![Station { name: "One".into(), url: "http://localhost/".into(), about: "Jazz".into() }];
             app.queue = app.lists[0].entries.iter().take(3).map(|e| e.id).collect();
             for (page, tab) in [Tab::Collection, Tab::Radio, Tab::Queue, Tab::Playing, Tab::Radio].into_iter().enumerate() {
-                app.saved.casting = page == 4;
+                app.saved.online = [Online::Radio, Online::Podcasts, Online::YouTube][page % 3];
                 app.saved.wall = page % 2 == 0;
                 app.saved.analyzer = KINDS[page + 3].0;
                 app.room_open = true;
@@ -2295,6 +2400,75 @@ mod tests {
         assert_eq!(app.decks[0].entry, Some(second));
         assert!(app.decks[0].on_air.is_none() || !app.live(0));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn youtube_tracks_are_fetched_kept_ahead_and_skipped_when_gone() {
+        use crate::tube::{self, Ask};
+        use std::os::unix::fs::PermissionsExt;
+        let (ctx, mut app, mut console) = setup(View::Player);
+        let dir = folder("clips");
+        silence(&mut app, &mut console, &dir, &["a.wav"]);
+        let script = dir.join("yt-dlp");
+        let body = format!(
+            "#!/bin/sh\nwhile [ $# -gt 1 ]; do [ \"$1\" = -o ] && to=$2; shift; done\ncase $1 in *bbbbbbbbbbb) echo 'ERROR: [youtube] bbbbbbbbbbb: Gone' >&2; exit 1;; esac\ncp {} \"$to\"\n",
+            dir.join("a.wav").display()
+        );
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, PermissionsExt::from_mode(0o755)).unwrap();
+        app.tube.helper = Some(script);
+        let track = |id: &str| Track { path: tube::home().unwrap().join(format!("{id}.m4a")), title: id.into(), seconds: Some(9.0), ..Default::default() };
+        let tracks: Vec<Track> = ["aaaaaaaaaaa", "bbbbbbbbbbb", "ccccccccccc"].map(track).into();
+        let paths: Vec<PathBuf> = tracks.iter().map(|t| t.path.clone()).collect();
+        app.tube_found(&ctx, Ask::List("x".into()), Ok(tube::Found { name: "Mix".into(), tracks }));
+        assert_eq!((app.lists[app.active].name.as_str(), app.lists[app.active].entries.len()), ("Mix", 3));
+        assert!(app.tube.waiting[0].is_some() && !app.playing(0));
+        let until = |app: &mut Needledrop, console: &mut Console, done: &dyn Fn(&Needledrop) -> bool| {
+            for _ in 0..200 {
+                app.receive(&ctx);
+                if done(app) {
+                    return;
+                }
+                run(&ctx, app, console, 0.05);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("nothing came");
+        };
+        until(&mut app, &mut console, &|a| a.playing(0));
+        assert!(paths[0].is_file() && app.tube.waiting[0].is_none());
+        assert!((app.decks[0].duration - 10.0).abs() < 0.1);
+        app.next(&ctx, false);
+        until(&mut app, &mut console, &|a| a.playing(0) && a.decks[0].track.as_ref().unwrap().path == paths[2]);
+        assert!(!paths[1].exists());
+        assert!(app.error.as_deref().is_some_and(|e| e.contains("Gone")), "{:?} {:?}", app.error, app.notice);
+        std::fs::remove_file(&paths[2]).unwrap();
+        app.toggle(&ctx, 0);
+        app.toggle(&ctx, 0);
+        assert!(app.tube.waiting[0].is_some());
+        app.toggle(&ctx, 0);
+        until(&mut app, &mut console, &|a| a.tube.waiting[0].is_none());
+        assert!(!app.playing(0) && paths[2].is_file());
+        let known = app.tubes().into_iter().map(|t| (t.path.clone(), Arc::new(t))).collect();
+        assert_eq!(library::read_all(vec![paths[1].clone()], &known)[0].title, "bbbbbbbbbbb");
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(tube::home().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn stems_mute_solo_and_need_both_decks_for_a_swap() {
+        let (_, mut app, _) = setup(View::Mixer);
+        app.flip_part(0, 1);
+        app.decks[0].parts[2] = 0.5;
+        assert_eq!(app.part_levels(0, [1.0; PARTS]), [1.0, 0.0, 0.5, 1.0, 1.0, 1.0]);
+        app.solo_part(0, 0);
+        assert_eq!(app.part_levels(0, [1.0; PARTS])[0], 1.0);
+        assert_eq!(app.part_levels(0, [1.0; PARTS])[1..], [0.0; PARTS - 1]);
+        app.solo_part(0, 0);
+        assert_eq!(app.decks[0].off, [false; PARTS]);
+        assert_eq!(app.state(0), parts::State::Empty);
+        app.lend_vocals(0);
+        assert!(app.error.is_some() && app.decks[1].off == [false; PARTS]);
     }
 
     #[test]

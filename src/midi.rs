@@ -1,3 +1,4 @@
+use crate::stems::{NAMES, PARTS};
 use eframe::egui;
 use midir::{Ignore, MidiInput, MidiInputConnection};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -26,16 +27,22 @@ pub enum Action {
     Mix,
     Sample(usize),
     Talk,
+    Stem(usize, usize),
+    StemLevel(usize, usize),
+    Double,
+    VocalsOver(usize),
 }
 
 impl Action {
     pub fn all() -> Vec<Self> {
         use Action::*;
-        let mut out = vec![Cross, Master, Mix, Talk];
+        let mut out = vec![Cross, Master, Mix, Talk, Double];
         for d in 0..2 {
             let single = [Play, Cue, Sync, Loop, Listen, Jog, Tempo, Volume, Trim, High, Mid, Low, Filter, Echo, Reverb, Effect];
             out.extend(single.map(|a| a(d)));
             out.extend((0..8).map(|i| Hot(d, i)));
+            out.push(VocalsOver(d));
+            out.extend((0..PARTS).flat_map(|p| [Stem(d, p), StemLevel(d, p)]));
         }
         out.extend((0..8).map(Sample));
         out
@@ -67,6 +74,10 @@ impl Action {
             Mix => "Mix now".into(),
             Sample(i) => format!("Sample {}", i + 1),
             Talk => "Talkover".into(),
+            Stem(d, p) => deck(&format!("{} on, off", NAMES[p].to_lowercase()), d),
+            StemLevel(d, p) => deck(&format!("{} level", NAMES[p].to_lowercase()), d),
+            Double => "Same track on both decks".into(),
+            VocalsOver(d) => deck("vocals over the other deck", d),
         }
     }
 }

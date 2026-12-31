@@ -17,7 +17,9 @@ mod remote;
 mod room;
 mod sampler;
 mod spectrum;
+mod stems;
 mod theme;
+mod tube;
 mod widgets;
 
 use eframe::egui;

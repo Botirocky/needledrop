@@ -444,8 +444,20 @@ impl Engine {
     }
 
     pub fn grab(&self, deck: usize, from: f32, secs: f32) -> Option<Reel> {
-        let reel = self.kept.lock().ok()?[deck].as_ref().filter(|k| k.0 == self.generation[deck])?.1.clone();
-        reel.cut(from, secs)
+        self.kept(deck)?.cut(from, secs, self.decks[deck].levels())
+    }
+
+    pub fn kept(&self, deck: usize) -> Option<Arc<Reel>> {
+        Some(self.kept.lock().ok()?[deck].as_ref().filter(|k| k.0 == self.generation[deck])?.1.clone())
+    }
+
+    pub fn double(&self, from: usize) -> bool {
+        let Some(reel) = self.kept(from) else { return false };
+        let (to, generation) = (1 - from, self.generation[1 - from]);
+        if let Ok(mut kept) = self.kept.lock() {
+            kept[to] = Some((generation, reel.clone()));
+        }
+        self.reels.send((to, reel, generation)).is_ok()
     }
 
     pub fn broadcast(&mut self, deck: usize, live: Live) {
@@ -570,7 +582,7 @@ impl Drop for Engine {
     }
 }
 
-fn write_flac(file: File, rate: u32, rx: Receiver<Vec<[f32; 2]>>) -> std::io::Result<()> {
+pub fn write_flac(file: File, rate: u32, rx: Receiver<Vec<[f32; 2]>>) -> std::io::Result<()> {
     use flacenc::bitsink::ByteSink;
     use flacenc::component::{BitRepr, StreamInfo};
     use flacenc::error::Verify;

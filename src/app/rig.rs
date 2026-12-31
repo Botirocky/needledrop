@@ -202,6 +202,7 @@ impl Needledrop {
             Action::Effect(d) => self.decks[d].fx_amount,
             Action::Cross => self.cross,
             Action::Master => self.saved.volume,
+            Action::StemLevel(d, p) => self.decks[d].parts[p],
             _ => return None,
         })
     }
@@ -242,6 +243,7 @@ impl Needledrop {
                 self.mix = None;
             }
             Action::Master => self.saved.volume = v,
+            Action::StemLevel(d, p) => self.decks[d].parts[p] = v,
             Action::Jog(d) if self.playing(d) => {
                 self.decks[d].nudge = (self.decks[d].nudge + signal.turn as f32 * 0.006).clamp(-0.12, 0.12);
             }
@@ -260,6 +262,9 @@ impl Needledrop {
             Action::Mix => self.start_mix(ctx, false),
             Action::Sample(i) => self.shoot(i),
             Action::Talk => self.talk = !self.talk,
+            Action::Stem(d, p) => self.flip_part(d, p),
+            Action::Double => self.double(ctx),
+            Action::VocalsOver(d) => self.lend_vocals(d),
         }
     }
 

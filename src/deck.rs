@@ -1,9 +1,10 @@
 use crate::dsp::{load, Coef, State};
+use crate::stems::{self, Stems, PARTS, VOCALS};
 use rodio::Source;
 use std::collections::VecDeque;
 use std::f32::consts::FRAC_PI_2;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 #[derive(Clone, Copy)]
@@ -34,9 +35,10 @@ pub enum Param {
     Grid,
     Listen,
     Vocal,
+    Snap,
 }
 
-const PARAMS: usize = 26;
+const PARAMS: usize = 27;
 const NO_HOLD: u64 = u64::MAX;
 const FADE: u32 = 256;
 pub const REEL_MINUTES: usize = 25;
@@ -50,6 +52,7 @@ pub enum Stop {
 pub struct Reel {
     frames: Vec<[i16; 2]>,
     rate: f64,
+    stems: OnceLock<Arc<Stems>>,
 }
 
 impl Reel {
@@ -65,17 +68,73 @@ impl Reel {
             frames.push(f.map(|s| (s.clamp(-1.0, 1.0) * 32767.0) as i16));
         }
         frames.shrink_to_fit();
-        (frames.len() > 8).then_some(Self { frames, rate })
+        (frames.len() > 8).then_some(Self { frames, rate, stems: OnceLock::new() })
     }
 
-    pub fn cut(&self, from: f32, secs: f32) -> Option<Self> {
+    pub fn cut(&self, from: f32, secs: f32, levels: [f32; PARTS]) -> Option<Self> {
         let at = |t: f32| ((t.max(0.0) as f64 * self.rate) as usize).min(self.frames.len());
-        let frames = self.frames[at(from)..at(from + secs)].to_vec();
-        (frames.len() > 64).then_some(Self { frames, rate: self.rate })
+        let (from, to) = (at(from), at(from + secs));
+        let whole = levels.iter().all(|l| *l == 1.0);
+        let frames = match self.stems.get().filter(|_| !whole) {
+            Some(stems) => (from..to)
+                .map(|i| self.parted(stems, i as f64, &levels, &[1.0; PARTS])[1].map(|s| (s.clamp(-1.0, 1.0) * 32767.0) as i16))
+                .collect(),
+            None => self.frames[from..to].to_vec(),
+        };
+        (frames.len() > 64).then_some(Self { frames, rate: self.rate, stems: OnceLock::new() })
+    }
+
+    pub fn seconds(&self) -> f32 {
+        (self.frames.len() as f64 / self.rate) as f32
+    }
+
+    pub fn length(&self, rate: f64) -> usize {
+        (self.frames.len() as f64 / self.rate * rate) as usize
+    }
+
+    pub fn stems(&self) -> Option<&Arc<Stems>> {
+        self.stems.get()
+    }
+
+    pub fn adopt(&self, stems: Arc<Stems>) {
+        let _ = self.stems.set(stems);
+    }
+
+    pub fn at_rate(&self, i: usize, rate: f64) -> [f32; 2] {
+        let step = self.rate / rate;
+        let n = step.round().max(1.0);
+        let sum = (0..n as usize).fold([0.0; 2], |sum: [f32; 2], k| {
+            let s = self.sample((i as f64 + k as f64 / n) * step);
+            [sum[0] + s[0], sum[1] + s[1]]
+        });
+        sum.map(|s| s / n as f32)
+    }
+
+    fn parted(&self, stems: &Stems, at: f64, levels: &[f32; PARTS], aims: &[f32; PARTS]) -> [[f32; 2]; 2] {
+        let at = at * stems::RATE / self.rate;
+        if !stems.ready(at) {
+            return [[0.0; 2], self.sample(at * self.rate / stems::RATE)];
+        }
+        let (i, t) = (at.floor() as i64, at.fract() as f32);
+        let mut out = [[0.0f32; 2]; 2];
+        for p in 0..PARTS {
+            if levels[p] < 1e-4 {
+                continue;
+            }
+            let s = if t == 0.0 {
+                stems.frame(p, i)
+            } else {
+                hermite([stems.frame(p, i - 1), stems.frame(p, i), stems.frame(p, i + 1), stems.frame(p, i + 2)], t)
+            };
+            for (bus, share) in out.iter_mut().zip([1.0 - aims[p], aims[p]]) {
+                *bus = std::array::from_fn(|c| bus[c] + s[c] * levels[p] * share);
+            }
+        }
+        out
     }
 
     pub fn synth(frames: Vec<[f32; 2]>, rate: u32) -> Self {
-        Self { frames: frames.into_iter().map(|f| f.map(|s| (s.clamp(-1.0, 1.0) * 32767.0) as i16)).collect(), rate: rate as f64 }
+        Self { frames: frames.into_iter().map(|f| f.map(|s| (s.clamp(-1.0, 1.0) * 32767.0) as i16)).collect(), rate: rate as f64, stems: OnceLock::new() }
     }
 
     pub fn step(&self, out_rate: f64) -> f64 {
@@ -121,6 +180,9 @@ struct Drive {
     lock: bool,
     pitch: f64,
     playing: bool,
+    snap: bool,
+    levels: [f32; PARTS],
+    aims: [f32; PARTS],
 }
 
 impl Default for Drive {
@@ -137,6 +199,9 @@ impl Default for Drive {
             lock: false,
             pitch: 1.0,
             playing: true,
+            snap: false,
+            levels: [1.0; PARTS],
+            aims: [1.0; PARTS],
         }
     }
 }
@@ -158,6 +223,15 @@ struct Head {
     blend: f32,
     motor: f64,
     rest: Option<f64>,
+    levels: [f32; PARTS],
+    aims: [f32; PARTS],
+    split: f32,
+}
+
+type Buses = [[f32; 2]; 2];
+
+fn blend(a: Buses, b: Buses, t: f32) -> Buses {
+    std::array::from_fn(|k| std::array::from_fn(|c| a[k][c] + (b[k][c] - a[k][c]) * t))
 }
 
 impl Head {
@@ -173,7 +247,34 @@ impl Head {
             blend: 0.0,
             motor: 0.0,
             rest: None,
+            levels: [1.0; PARTS],
+            aims: [1.0; PARTS],
+            split: 0.0,
         }
+    }
+
+    fn hear(&self, at: f64) -> Buses {
+        match self.reel.stems.get().filter(|_| self.split > 0.0) {
+            Some(stems) if self.split >= 1.0 => self.reel.parted(stems, at, &self.levels, &self.aims),
+            Some(stems) => {
+                let whole = [[0.0; 2], self.reel.sample(at)];
+                blend(whole, self.reel.parted(stems, at, &self.levels, &self.aims), self.split)
+            }
+            None => [[0.0; 2], self.reel.sample(at)],
+        }
+    }
+
+    fn part(&mut self, drive: &Drive) {
+        let ready = self.reel.stems.get().is_some_and(|s| s.ready(self.at * stems::RATE / self.reel.rate));
+        let mut plain = true;
+        for (now, want) in self.levels.iter_mut().zip(drive.levels).chain(self.aims.iter_mut().zip(drive.aims)) {
+            *now += (want - *now) * 0.002;
+            if (*now - want).abs() < 1e-3 {
+                *now = want;
+            }
+            plain &= *now == 1.0;
+        }
+        self.split = if ready && !plain { (self.split + 0.004).min(1.0) } else { (self.split - 0.004).max(0.0) };
     }
 
     fn park(&mut self, moved: bool, silent: bool) {
@@ -209,7 +310,7 @@ impl Head {
         from + best(&mut (rough - 7..=rough + 7)) as f64
     }
 
-    fn stretched(&mut self, tempo: f64, ratio: f64, step: f64, out_rate: f64) -> [f32; 2] {
+    fn stretched(&mut self, tempo: f64, ratio: f64, step: f64, out_rate: f64) -> Buses {
         let size = (out_rate * 0.04) as usize * 2;
         let half = size / 2;
         if self.fresh {
@@ -224,17 +325,19 @@ impl Head {
                 self.grains[i] = Grain { at, t: 0 };
             }
         }
-        let mut out = [0.0; 2];
-        for g in &mut self.grains {
+        let mut out = [[0.0; 2]; 2];
+        for i in 0..2 {
+            let g = self.grains[i];
             let w = 0.5 - 0.5 * (std::f32::consts::TAU * g.t as f32 / size as f32).cos();
-            let s = self.reel.sample(g.at + g.t as f64 * ratio * step);
-            out = [out[0] + s[0] * w, out[1] + s[1] * w];
-            g.t += 1;
+            let s = self.hear(g.at + g.t as f64 * ratio * step);
+            out = std::array::from_fn(|k| std::array::from_fn(|c| out[k][c] + s[k][c] * w));
+            self.grains[i].t += 1;
         }
         out
     }
 
-    fn next(&mut self, drive: &Drive, out_rate: f64) -> Option<[f32; 2]> {
+    fn next(&mut self, drive: &Drive, out_rate: f64) -> Option<Buses> {
+        self.part(drive);
         let rate = self.reel.rate;
         let step = rate / out_rate;
         let last = self.reel.frames.len() as f64 - 1.0;
@@ -278,20 +381,18 @@ impl Head {
             self.jump(to);
         }
 
-        let mut out = if self.blend < 1.0 { self.reel.sample(self.at) } else { [0.0; 2] };
+        let mut out = if self.blend < 1.0 { self.hear(self.at) } else { [[0.0; 2]; 2] };
         let shaped = ((drive.lock && (drive.speed - 1.0).abs() > 1e-4) || (drive.pitch - 1.0).abs() > 1e-4) && !free;
         self.blend = if shaped { (self.blend + 0.004).min(1.0) } else { (self.blend - 0.004).max(0.0) };
         if self.blend > 0.0 {
             let ratio = if drive.lock { drive.pitch } else { tempo * drive.pitch };
             let wet = self.stretched(tempo, ratio, step, out_rate);
-            out = std::array::from_fn(|c| out[c] + (wet[c] - out[c]) * self.blend);
+            out = blend(out, wet, self.blend);
         } else {
             self.fresh = true;
         }
         if let Some((at, v, left)) = self.fade {
-            let old = self.reel.sample(at);
-            let k = left as f32 / FADE as f32;
-            out = std::array::from_fn(|c| out[c] + (old[c] - out[c]) * k);
+            out = blend(out, self.hear(at), left as f32 / FADE as f32);
             self.fade = (left > 1).then_some((at + v * step, v, left - 1));
         }
 
@@ -299,7 +400,8 @@ impl Head {
         self.at = (self.at + self.v * step).clamp(0.0, last);
         if looped {
             let (start, len) = (drive.loop_start * rate, (drive.loop_len * rate).max(64.0));
-            if self.at >= start + len || (self.at >= last && start < last) {
+            let outside = drive.snap && !(start..start + len).contains(&self.at);
+            if outside || self.at >= start + len || (self.at >= last && start < last) {
                 let to = start + (self.at - start).rem_euclid(len);
                 self.jump(if to >= last { start } else { to });
             } else if self.v < 0.0 && self.at < start && before >= start {
@@ -324,6 +426,8 @@ pub struct DeckShared {
     pub ready: AtomicBool,
     hold: AtomicU64,
     stop: AtomicU32,
+    levels: [AtomicU32; PARTS],
+    aims: [AtomicU32; PARTS],
     pub meter: [AtomicU32; 2],
 }
 
@@ -342,6 +446,8 @@ impl DeckShared {
             ready: AtomicBool::new(false),
             hold: AtomicU64::new(NO_HOLD),
             stop: AtomicU32::new(0),
+            levels: std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())),
+            aims: std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())),
             meter: Default::default(),
         };
         for (p, v) in [(Param::Trim, 1.0), (Param::Fader, 1.0), (Param::Cross, 1.0), (Param::Speed, 1.0), (Param::EchoTime, 0.375), (Param::Pitch, 1.0), (Param::FxPeriod, 0.5)] {
@@ -354,6 +460,16 @@ impl DeckShared {
         if self.params[param as usize].swap(value.to_bits(), Ordering::Relaxed) != value.to_bits() {
             self.version.fetch_add(1, Ordering::Release);
         }
+    }
+
+    pub fn part(&self, levels: [f32; PARTS], aims: [f32; PARTS]) {
+        for (slot, v) in self.levels.iter().zip(levels).chain(self.aims.iter().zip(aims)) {
+            slot.store(v.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    pub fn levels(&self) -> [f32; PARTS] {
+        std::array::from_fn(|p| load(&self.levels[p]))
     }
 
     pub fn get(&self, param: Param) -> f32 {
@@ -658,6 +774,10 @@ struct Effect {
     count: f32,
     bands: [[f32; 2]; 2],
     turn: f32,
+    loopback: Vec<[f32; 2]>,
+    step: usize,
+    last: f32,
+    noise: u32,
 }
 
 impl Effect {
@@ -672,12 +792,18 @@ impl Effect {
             count: 0.0,
             bands: Default::default(),
             turn: 0.0,
+            loopback: vec![[0.0; 2]; (rate * 2.0) as usize],
+            step: 0,
+            last: 0.0,
+            noise: 0x9E37_79B9,
         }
     }
 
-    fn run(&mut self, kind: u32, target: f32, phase: f32, rate: f32, frame: [f32; 2]) -> [f32; 2] {
+    fn run(&mut self, kind: u32, target: f32, phase: f32, period: f32, rate: f32, frame: [f32; 2]) -> [f32; 2] {
         self.amount += (target - self.amount) * 0.002;
         let depth = self.amount;
+        self.step = if phase < self.last - 0.5 { 0 } else { self.step + 1 };
+        self.last = phase;
         let wave = 0.5 - 0.5 * (std::f32::consts::TAU * phase).cos();
         let mut out = frame;
         match kind {
@@ -732,6 +858,40 @@ impl Effect {
                 let carrier = (std::f32::consts::TAU * self.turn).sin();
                 out = out.map(|x| x * (1.0 - depth + depth * carrier));
             }
+            8 => {
+                let slice = ((period * rate / 4.0) as usize).clamp(64, self.loopback.len());
+                if self.step < slice {
+                    self.loopback[self.step] = frame;
+                } else {
+                    let at = self.step % slice;
+                    let edge = (at.min(slice - at) as f32 / 64.0).min(1.0);
+                    let mix = (depth * 2.0).min(1.0);
+                    out = std::array::from_fn(|c| out[c] + (self.loopback[at][c] * edge - out[c]) * mix);
+                }
+            }
+            9 => {
+                let push = 1.0 + depth * 12.0;
+                out = out.map(|x| x + ((x * push).tanh() / push.sqrt() - x) * (depth * 4.0).min(1.0));
+            }
+            10 => {
+                self.noise ^= self.noise << 13;
+                self.noise ^= self.noise >> 17;
+                self.noise ^= self.noise << 5;
+                let hiss = self.noise as f32 / u32::MAX as f32 - 0.5;
+                let f = 2.0 * (std::f32::consts::PI * (300.0 * 24f32.powf(phase)).min(rate / 7.0) / rate).sin();
+                let [low, band] = &mut self.bands[0];
+                *low += f * *band;
+                let high = hiss - *low - 0.5 * *band;
+                *band += f * high;
+                let swell = *band * phase * phase * depth * 0.8;
+                out = out.map(|x| x + swell);
+            }
+            11 => {
+                let dip = (1.0 - phase * 1.6).max(0.0);
+                let want = 1.0 - depth * 0.95 * dip * dip;
+                self.gate += (want - self.gate) * (600.0 / rate);
+                out = out.map(|x| x * self.gate);
+            }
             _ => {}
         }
         out
@@ -770,10 +930,10 @@ pub struct Strip {
     queued: Option<(Stream, u32)>,
     pub spent: Option<Stream>,
     eq: [Coef; 3],
-    eq_state: [[State; 3]; 2],
+    eq_state: [[State; 3]; 4],
     filter: f32,
     filter_coef: Option<Coef>,
-    filter_state: [State; 2],
+    filter_state: [State; 4],
     echo: [Line; 2],
     reverb: [Reverb; 2],
     trim: f32,
@@ -857,7 +1017,13 @@ impl Strip {
             lock: get(Param::KeyLock) > 0.5,
             pitch: get(Param::Pitch) as f64,
             playing: self.shared.playing.load(Ordering::Relaxed),
+            snap: get(Param::Snap) > 0.5,
+            levels: self.shared.levels(),
+            aims: std::array::from_fn(|p| load(&self.shared.aims[p])),
         };
+        if get(Param::Vocal) > 0.5 {
+            self.drive.levels[VOCALS] = 0.0;
+        }
         let target = self.shared.get(Param::Filter);
         self.filter += (target - self.filter) * 0.08;
         self.filter_coef = (self.filter.abs() > 0.02).then(|| {
@@ -926,20 +1092,22 @@ impl Strip {
         if let Some(h) = self.stream.as_mut().and_then(|s| s.head.as_mut()) {
             h.park(moved, self.gate <= 0.001);
         }
-        let mut frame = [0.0; 2];
+        let mut buses = [[0.0; 2]; 2];
+        let mut split = 0.0;
         if (moved || self.gate > 0.001)
             && let Some(stream) = &mut self.stream
         {
             let (speed, length, rate) = (self.shared.get(Param::Speed), self.shared.get(Param::Loop), self.rate as f64);
             let mut next = match &mut stream.head {
                 Some(h) => h.next(&self.drive, rate),
-                None => stream.next(speed, length, rate),
+                None => stream.next(speed, length, rate).map(|f| [[0.0; 2], f]),
             };
+            split = stream.head.as_ref().map_or(0.0, |h| h.split);
             if next.is_none() && playing && self.shared.seek.load(Ordering::Acquire) == NO_SEEK {
                 if let Some((fresh, generation)) = self.queued.take() {
                     self.spent = Some(std::mem::replace(stream, fresh));
                     stream.lock = self.drive.lock;
-                    next = stream.next(speed, length, rate);
+                    next = stream.next(speed, length, rate).map(|f| [[0.0; 2], f]);
                     self.shared.pos.store(0, Ordering::Relaxed);
                     self.shared.ready.store(false, Ordering::Release);
                     self.shared.generation.store(generation, Ordering::Release);
@@ -950,7 +1118,7 @@ impl Strip {
             }
             if let Some(f) = next {
                 let level = if self.shared.get(Param::ReplayGain) > 0.5 { stream.gain } else { 1.0 };
-                frame = f.map(|s| s * self.gate * level);
+                buses = f.map(|b| b.map(|s| s * self.gate * level));
             }
         }
         self.trim += (self.shared.get(Param::Trim) - self.trim) * 0.002;
@@ -963,13 +1131,13 @@ impl Strip {
         let amount = self.shared.get(Param::FxAmount);
         self.listen += (self.shared.get(Param::Listen) - self.listen) * 0.002;
         self.vocal += (self.shared.get(Param::Vocal) - self.vocal) * 0.002;
-        let mid = (frame[0] + frame[1]) * 0.5;
+        let mid = (buses[1][0] + buses[1][1]) * 0.5;
         self.bass += (mid - self.bass) * (std::f32::consts::TAU * 180.0 / self.rate).min(1.0);
         if self.vocal > 0.001 {
-            frame = frame.map(|s| s - (mid - self.bass) * self.vocal);
+            buses[1] = buses[1].map(|s| s - (mid - self.bass) * self.vocal * (1.0 - split));
         }
-        let mut dry = [0.0; 2];
-        for (c, s) in frame.iter().enumerate() {
+        let mut shaped = [0.0; 4];
+        for (c, s) in buses.as_flattened().iter().enumerate() {
             let mut x = (*s * self.trim) as f64;
             for (state, coef) in self.eq_state[c].iter_mut().zip(&self.eq) {
                 x = state.run(coef, x);
@@ -977,17 +1145,20 @@ impl Strip {
             if let Some(coef) = &self.filter_coef {
                 x = self.filter_state[c].run(coef, x);
             }
-            dry[c] = x as f32;
+            shaped[c] = x as f32;
         }
-        let dry = self.effect.run(kind, amount, phase, self.rate, dry);
-        self.phones = dry.map(|s| s * self.listen);
+        let [l, r, wet_l, wet_r] = shaped;
+        let clean = [l, r];
+        let aimed = self.effect.run(kind, amount, phase, period, self.rate, [wet_l, wet_r]);
+        self.phones = std::array::from_fn(|c| (clean[c] + aimed[c]) * self.listen);
+        let mut frame = [0.0; 2];
         for (c, s) in frame.iter_mut().enumerate() {
-            let dry = dry[c];
+            let dry = aimed[c];
             let wet = self.echo[c].back(delay);
             self.echo[c].push(dry * echo * 0.8 + wet * 0.5);
             let space = self.reverb[c].run(dry * reverb);
             self.gain[c] += (self.goal[c] - self.gain[c]) * 0.002;
-            *s = (dry + wet + space) * self.gain[c];
+            *s = (clean[c] + dry + wet + space) * self.gain[c];
             self.shared.meter[c].fetch_max(s.abs().to_bits(), Ordering::Relaxed);
         }
         frame
@@ -1007,6 +1178,87 @@ mod tests {
     fn ramp(frames: usize, rate: u32) -> Stream {
         let data: Vec<f32> = (0..frames).map(|i| i as f32).collect();
         Stream::new(SamplesBuffer::new(ChannelCount::new(1).unwrap(), SampleRate::new(rate).unwrap(), data))
+    }
+
+    fn parted(secs: usize) -> Arc<Reel> {
+        let tone = |i: usize, hz: f32| (std::f32::consts::TAU * hz * i as f32 / 44100.0).sin() * 0.3;
+        let n = 44100 * secs;
+        let reel = Reel::synth((0..n).map(|i| [tone(i, 300.0) + tone(i, 2000.0); 2]).collect(), 44100);
+        let stems = Stems::new(n);
+        stems.fill(VOCALS, 0, &(0..n).map(|i| [tone(i, 2000.0); 2]).collect::<Vec<_>>());
+        stems.fill(stems::BASS, 0, &(0..n).map(|i| [tone(i, 300.0); 2]).collect::<Vec<_>>());
+        stems.mark(0, n);
+        reel.adopt(Arc::new(stems));
+        Arc::new(reel)
+    }
+
+    fn strength(out: &[f32], hz: f32) -> f32 {
+        let (re, im) = out.iter().enumerate().fold((0.0, 0.0), |(re, im), (i, s)| {
+            let (sin, cos) = (std::f32::consts::TAU * hz * i as f32 / 48000.0).sin_cos();
+            (re + s * cos, im + s * sin)
+        });
+        (re * re + im * im).sqrt() * 2.0 / out.len() as f32
+    }
+
+    #[test]
+    fn a_muted_stem_is_gone_and_effects_reach_only_their_target() {
+        let shared = DeckShared::new();
+        let mut strip = Strip::new(shared.clone(), 48000);
+        strip.swap(Some(ramp(10, 44100)), true, 1);
+        strip.give(parted(20), 1);
+        let mut pull = |n: usize| (0..n).map(|_| strip.run()[0]).collect::<Vec<f32>>();
+        pull(24000);
+        let whole = pull(48000);
+        assert!(strength(&whole, 2000.0) > 0.25 && strength(&whole, 300.0) > 0.25);
+        let mut levels = [1.0; PARTS];
+        levels[VOCALS] = 0.0;
+        shared.part(levels, [1.0; PARTS]);
+        pull(24000);
+        let music = pull(48000);
+        assert!(strength(&music, 2000.0) < 0.002 && strength(&music, 300.0) > 0.25, "{}", strength(&music, 2000.0));
+        let mut aims = [0.0; PARTS];
+        aims[VOCALS] = 1.0;
+        shared.part([1.0; PARTS], aims);
+        shared.set(Param::FxKind, 5.0);
+        shared.set(Param::FxAmount, 1.0);
+        shared.set(Param::FxPeriod, 0.5);
+        pull(24000);
+        let mixed = pull(48000);
+        assert!((strength(&mixed, 300.0) - strength(&whole, 300.0)).abs() < 0.01);
+        assert!(strength(&mixed, 2000.0) < 0.2, "{}", strength(&mixed, 2000.0));
+    }
+
+    #[test]
+    fn a_slice_jumps_in_time_and_slip_brings_the_track_back() {
+        let shared = DeckShared::new();
+        let mut strip = Strip::new(shared.clone(), 44100);
+        strip.swap(Some(ramp(10, 44100)), true, 1);
+        strip.give(parted(20), 1);
+        let mut pull = |n: usize| (0..n).for_each(|_| { strip.run(); });
+        pull(44100 * 3 + 11025);
+        for (param, v) in [(Param::LoopStart, 1.0), (Param::Loop, 0.5), (Param::Slip, 1.0), (Param::Snap, 1.0)] {
+            shared.set(param, v);
+        }
+        pull(4410);
+        let at = shared.position();
+        assert!((1.3..1.4).contains(&at), "{at}");
+        pull(44100);
+        assert!((1.0..1.5).contains(&shared.position()));
+        for param in [Param::Loop, Param::Slip, Param::Snap] {
+            shared.set(param, 0.0);
+        }
+        pull(4410);
+        let at = shared.position();
+        assert!((4.4..4.5).contains(&at), "{at}");
+    }
+
+    #[test]
+    fn a_grab_takes_only_the_stems_that_play() {
+        let mut levels = [1.0; PARTS];
+        levels[stems::BASS] = 0.0;
+        let cut = parted(5).cut(1.0, 1.0, levels).unwrap();
+        let out: Vec<f32> = (0..48000).map(|i| cut.sample(i as f64 * 44100.0 / 48000.0)[0]).collect();
+        assert!(strength(&out, 300.0) < 0.01 && strength(&out, 2000.0) > 0.25);
     }
 
     #[test]
@@ -1081,7 +1333,7 @@ mod tests {
         let rate = 48000.0;
         let wave = |i: usize| ((i as f64 / rate * hz * std::f64::consts::TAU).sin() * 20000.0) as i16;
         let frames = (0..(secs * rate) as usize).map(|i| [wave(i); 2]).collect();
-        Head::new(Arc::new(Reel { frames, rate }), 0.0)
+        Head::new(Arc::new(Reel { frames, rate, stems: OnceLock::new() }), 0.0)
     }
 
     fn pitch(out: &[f32]) -> f64 {
@@ -1090,7 +1342,7 @@ mod tests {
     }
 
     fn turn(h: &mut Head, drive: &Drive, n: usize) -> Vec<f32> {
-        (0..n).map_while(|_| h.next(drive, 48000.0)).map(|f| f[0]).collect()
+        (0..n).map_while(|_| h.next(drive, 48000.0)).map(|f| f[1][0]).collect()
     }
 
     #[test]
@@ -1100,9 +1352,9 @@ mod tests {
             s.next(1.0, 0.0, 48000.0);
         }
         let frames = (0..4000).map(|i| [i as i16; 2]).collect();
-        s.give(Arc::new(Reel { frames, rate: 48000.0 }));
+        s.give(Arc::new(Reel { frames, rate: 48000.0, stems: OnceLock::new() }));
         let h = s.head.as_mut().unwrap();
-        let first = h.next(&Drive::default(), 48000.0).unwrap()[0] * 32767.0;
+        let first = h.next(&Drive::default(), 48000.0).unwrap()[1][0] * 32767.0;
         assert!((first - 1001.0).abs() < 0.1, "{first}");
     }
 
@@ -1168,12 +1420,12 @@ mod tests {
 
     #[test]
     fn every_effect_stays_bounded_and_does_something() {
-        for kind in 0..=7 {
+        for kind in 0..=11 {
             let mut fx = Effect::new(48000.0);
             let (mut peak, mut change) = (0.0f32, 0.0f32);
             for i in 0..96000 {
                 let x = (i as f32 * 0.03).sin() * 0.8;
-                let y = fx.run(kind, 1.0, (i as f32 / 24000.0).fract(), 48000.0, [x; 2])[0];
+                let y = fx.run(kind, 1.0, (i as f32 / 24000.0).fract(), 0.5, 48000.0, [x; 2])[0];
                 assert!(y.is_finite());
                 peak = peak.max(y.abs());
                 change = change.max((y - x).abs());

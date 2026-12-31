@@ -1,4 +1,4 @@
-use super::dj::{beats, DECK, EFFECTS, NAMES};
+use super::dj::{beats, DECK, NAMES};
 use super::*;
 use crate::dsp::{curve_db, slider_from_gain, GAIN_MAX, GAIN_MIN};
 use crate::spectrum::{freq_to_x, x_to_freq, BARS};
@@ -208,7 +208,7 @@ impl Needledrop {
             }
         }
         let at = inner.min + vec2(58.0, 48.0);
-        let hint = "Take out the vocals. Works on stereo recordings with the singer in the middle";
+        let hint = "Take out the vocals. Clean with stems, otherwise it cuts the middle of the stereo picture";
         if pad(ui, Rect::from_min_size(at, vec2(second - 60.0, 28.0)), Id::unique(("vocal", d)), "Vox", deck.vocal, false, hint).clicked() {
             deck.vocal = !deck.vocal;
         }
@@ -288,16 +288,10 @@ impl Needledrop {
             inside(ui, line(120.0 + 38.0 * d as f32, 32.0), ("fx", d), |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let deck = &mut self.decks[d];
                     let (r, _) = ui.allocate_exact_size(vec2(16.0, 32.0), Sense::hover());
                     ui.painter().text(r.left_center(), Align2::LEFT_CENTER, NAMES[d], medium(14.0), SECOND);
-                    let r = chip(ui, EFFECTS[deck.fx], 66.0, deck.fx > 0, false, "Effect, click for the next one");
-                    if r.clicked() {
-                        deck.fx = (deck.fx + 1) % EFFECTS.len();
-                    }
-                    if r.secondary_clicked() {
-                        deck.fx = 0;
-                    }
+                    self.effect_menu(ui, d);
+                    let deck = &mut self.decks[d];
                     let r = chip(ui, &beats(PERIODS[deck.fx_beats]), 32.0, false, false, "Effect speed in beats, right-click to go back");
                     if r.clicked() {
                         deck.fx_beats = (deck.fx_beats + 1) % PERIODS.len();
@@ -550,12 +544,16 @@ impl Needledrop {
         }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-            for (curve, name) in [(Desk::Waves, "Waveforms"), (Desk::Equalizer, "Equalizer"), (Desk::Sampler, "Sampler")] {
+            for (curve, name) in [(Desk::Waves, "Waveforms"), (Desk::Stems, "Stems"), (Desk::Touch, "Touch pads"), (Desk::Equalizer, "Equalizer"), (Desk::Sampler, "Sampler")] {
                 if text_button(ui, None, name, self.saved.desk == curve).clicked() {
                     self.saved.desk = curve;
                 }
             }
             ui.add_space(8.0);
+            if self.saved.desk == Desk::Stems {
+                self.stem_tools(ui);
+                return;
+            }
             if self.saved.desk != Desk::Equalizer {
                 switch(ui, &mut self.saved.quantize, "Quantize", "Cues and loops land on the beat");
                 switch(ui, &mut self.saved.beatmix, "Beat match", "Mix now and Auto line up tempo and beats, then ease back to normal speed");
@@ -571,11 +569,13 @@ impl Needledrop {
                 }
             }
         });
-        let eq = spare.max(if self.saved.desk == Desk::Equalizer { 196.0 } else { 140.0 });
+        let eq = spare.max(if self.saved.desk == Desk::Equalizer { 196.0 } else { 150.0 });
         match self.saved.desk {
             Desk::Waves => self.waves(ui, eq),
             Desk::Equalizer => self.equalizer(ui, eq),
             Desk::Sampler => self.sampler(ui, eq),
+            Desk::Stems => self.stem_desk(ui, eq),
+            Desk::Touch => self.touch_desk(ui, eq),
         }
         self.console(ui);
         if let Some(e) = &self.error {

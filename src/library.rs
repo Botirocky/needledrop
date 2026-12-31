@@ -125,7 +125,7 @@ pub fn read_all(paths: Vec<PathBuf>, known: &HashMap<PathBuf, Arc<Track>>) -> Ve
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(path) = paths.get(i) else { return out };
                 let track = match known.get(path) {
-                    Some(t) if [t.modified, 0].contains(&modified(path)) => t.clone(),
+                    Some(t) if crate::tube::id_of(path).is_some() || [t.modified, 0].contains(&modified(path)) => t.clone(),
                     _ => Arc::new(Track::read(path.clone())),
                 };
                 out.push((i, track));
@@ -199,13 +199,14 @@ pub fn find_cover(track: &Track, paths: &[PathBuf]) -> Result<(), String> {
     }
     let url = found.ok_or("No cover found for this track")?;
     let bytes = agent(&url).call().map_err(failed)?.body_mut().read_to_vec().map_err(failed)?;
-    image::load_from_memory(&bytes).map_err(|_| "The cover that came back cannot be read")?;
-    for path in paths {
-        let Some(file) = stored(path, "covers", "jpg") else { continue };
-        let _ = file.parent().map(std::fs::create_dir_all);
-        std::fs::write(file, &bytes).map_err(|e| format!("Cannot save the cover: {e}"))?;
-    }
-    Ok(())
+    paths.iter().try_for_each(|path| keep_cover(path, &bytes))
+}
+
+pub fn keep_cover(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    image::load_from_memory(bytes).map_err(|_| "The cover that came back cannot be read")?;
+    let Some(file) = stored(path, "covers", "jpg") else { return Ok(()) };
+    let _ = file.parent().map(std::fs::create_dir_all);
+    std::fs::write(file, bytes).map_err(|e| format!("Cannot save the cover: {e}"))
 }
 
 pub fn thumbnail(img: &image::DynamicImage, size: u32) -> ColorImage {
