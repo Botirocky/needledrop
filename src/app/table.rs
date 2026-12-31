@@ -354,6 +354,7 @@ impl Needledrop {
                 ("Move to new playlist", Act::Split),
                 ("Find tracks that mix well", Act::Blend(entry.track.clone())),
                 ("Edit tags", Act::Tags),
+                ("Copy files to a folder", Act::Copy),
                 ("Show in file manager", Act::Reveal(t.path.clone())),
                 ("Remove from playlist", Act::Remove),
             ] {
@@ -387,6 +388,7 @@ impl Needledrop {
                 let tracks = list.entries.iter().filter(|e| list.selected.contains(&e.id)).map(|e| e.track.clone()).collect();
                 self.edit_tags(tracks);
             }
+            Act::Copy => self.copy_files(ctx, true),
             Act::Remove => self.remove(&picked.into_iter().collect()),
             Act::Split => {
                 let list = &self.lists[self.active];
@@ -462,7 +464,7 @@ impl Needledrop {
         }
     }
 
-    fn footer(&mut self, ui: &mut Ui, rect: Rect) {
+    pub fn footer(&mut self, ui: &mut Ui, rect: Rect) {
         let list = &self.lists[self.active];
         let chosen = list.selected.len();
         let text = match (list.entries.len(), chosen) {
@@ -503,5 +505,6 @@ enum Act {
     Reveal(PathBuf),
     Blend(Arc<Track>),
     Tags,
+    Copy,
     Remove,
 }

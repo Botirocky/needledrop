@@ -43,6 +43,7 @@ pub struct Shelf {
     pub scans: usize,
     pub thumbs: HashMap<String, Option<TextureHandle>>,
     pub by: By,
+    pub version: u64,
     filter: String,
     opened: HashSet<String>,
     hits: Vec<Arc<Track>>,
@@ -103,6 +104,7 @@ impl Shelf {
         let by = self.by;
         tracks.sort_by_cached_key(|t| (by.key(t), artist_key(t), t.album.to_lowercase(), t.disc, t.number, t.title.to_lowercase()));
         self.tracks = tracks;
+        self.version += 1;
         self.stale = true;
     }
 
@@ -153,7 +155,7 @@ impl Shelf {
 }
 
 impl Needledrop {
-    fn thumb(&mut self, ctx: &egui::Context, track: &Track) -> Option<egui::TextureId> {
+    pub fn thumb(&mut self, ctx: &egui::Context, track: &Track) -> Option<egui::TextureId> {
         let key = album_key(track);
         if let Some(found) = self.shelf.thumbs.get(&key) {
             return found.as_ref().map(|t| t.id());
@@ -165,7 +167,7 @@ impl Needledrop {
             let (results, repaint) = (results.clone(), repaint.clone());
             std::thread::spawn(move || {
                 for (key, path) in rx {
-                    let image = library::cover(&path).map(|i| library::thumbnail(&i, 80));
+                    let image = library::cover(&path).map(|i| library::thumbnail(&i, 256));
                     if results.send(Msg::Thumb(key, image)).is_err() {
                         return;
                     }
@@ -232,6 +234,12 @@ impl Needledrop {
         let foot = Rect::from_min_size(pos2(ui.min_rect().left(), ui.max_rect().bottom() - 30.0), vec2(width, 30.0));
         let text = if self.shelf.scanning { "Scanning".into() } else { count(self.shelf.hits.len()) };
         line(ui.painter(), foot, &text, body(13.0), MUTED, Align::Min);
+        let again = Rect::from_min_max(pos2(foot.right() - 36.0, foot.top() - 3.0), pos2(foot.right(), foot.bottom() + 3.0));
+        inside(ui, again, "rescan", |ui| {
+            if icon_button(ui, Icon::Refresh, "Rescan the collection", self.shelf.scanning).clicked() && !self.shelf.scanning {
+                self.rescan(&ctx);
+            }
+        });
         if let Some(act) = act {
             self.shelf_act(&ctx, act);
         }

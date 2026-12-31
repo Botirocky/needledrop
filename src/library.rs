@@ -279,7 +279,37 @@ pub fn lyrics(path: &Path) -> Lyrics {
             Some(text.to_string())
         })
         .or_else(|| std::fs::read_to_string(stored(path, "lyrics", "lrc")?).ok());
-    text.map(|t| parse_lyrics(&t)).unwrap_or_default()
+    text.map(|t| parse_lyrics(&t)).or_else(|| track_list(path)).unwrap_or_default()
+}
+
+fn track_list(path: &Path) -> Option<Lyrics> {
+    let bytes = std::fs::read(path.with_extension("cue")).ok()?;
+    let lines = parse_cue(&String::from_utf8_lossy(&bytes));
+    (!lines.is_empty()).then_some(Lyrics { lines, synced: true })
+}
+
+fn parse_cue(text: &str) -> Vec<(Option<f32>, String)> {
+    let mut out: Vec<(Option<f32>, String)> = Vec::new();
+    let (mut title, mut artist) = (String::new(), String::new());
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let (word, rest) = line.trim().split_once(' ').unwrap_or_default();
+        let value = rest.trim().trim_matches('"');
+        match word {
+            "TRACK" => (title, artist) = Default::default(),
+            "TITLE" => title = value.into(),
+            "PERFORMER" => artist = value.into(),
+            "INDEX" => {
+                let Some(("01", at)) = value.split_once(' ') else { continue };
+                let parts: Vec<f32> = at.trim().split(':').filter_map(|p| p.parse().ok()).collect();
+                let [m, s, frames] = parts[..] else { continue };
+                let name = if artist.is_empty() { title.clone() } else { format!("{title}, {artist}") };
+                out.push((Some(m * 60.0 + s + frames / 75.0), name));
+            }
+            _ => {}
+        }
+    }
+    out.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    out
 }
 
 fn stored(path: &Path, folder: &str, kind: &str) -> Option<PathBuf> {

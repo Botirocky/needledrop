@@ -223,6 +223,9 @@ impl Needledrop {
                 if icon_button(ui, Icon::Close, "Close", false).clicked() {
                     self.equalizer_open = false;
                 }
+                if text_button(ui, None, "Effects", self.room_open).on_hover_text("Crossfeed, orbit, tape, vinyl and rain (R)").clicked() {
+                    self.room_open = !self.room_open;
+                }
                 if text_button(ui, None, "Reset", false).clicked() {
                     self.set_curve([0.0; 11]);
                 }

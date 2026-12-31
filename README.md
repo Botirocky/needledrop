@@ -27,11 +27,15 @@ curl -fsSL https://github.com/Botirocky/needledrop/releases/latest/download/inst
 **Collection and playlists**
 
 - Folders are scanned into an artist, album and track tree with covers and search
+- Album covers on one wall, sorted by artist, title, year or date added
+- Ctrl+K finds any track, playlist or command
 - Several playlists in tabs: sort, filter, drag to reorder, undo, import and export M3U
 - Star ratings, play counts, and smart playlists: top rated, most played, recently played, recently added, never played, or your own rules for genre, year, tempo and rating
 - Tempo and key columns, and a list of tracks that mix well with the one you picked
 - Group the collection by artist, genre, year or folder
-- Tag editor for one track or many, and duplicate removal
+- Put a playlist in mixing order, by tempo and key
+- Copy the files of a playlist to a folder, such as a USB stick
+- Tag editor for one track or many, and removal of duplicates and missing files
 - Missing covers can be looked up online with one click
 - Listening statistics: the last two weeks, top artists and top tracks
 - Shuffle without repeats, repeat, a queue you can see and reorder, and the last session restored on start
@@ -39,30 +43,48 @@ curl -fsSL https://github.com/Botirocky/needledrop/releases/latest/download/inst
 **Playback**
 
 - Gapless, or a crossfade of 2 to 20 seconds
-- ReplayGain, and a limiter that keeps boosted bands from distorting
+- ReplayGain, with measured loudness for files that have no tags, and a limiter that keeps boosted bands from distorting
 - Waveform seek bar, cover art, and lyrics that follow the song when timed lyrics are available. Missing lyrics can be looked up on [LRCLIB](https://lrclib.net) with one click
+- Clickable track lists for long recordings that come with a .cue file
+- Skip silence at the start and end of tracks
+- Keep the music going: when the playlist ends, similar tracks from your collection follow
+- Sound effects: headphone crossfeed, orbit, tape warmth, vinyl crackle and rain
 - Speed from 0.5 to 2 times with the pitch kept, and repeating a part you mark
 - Tracks over 20 minutes carry on where you left them
 - Full-screen view with cover, lyrics and analyzer, and a mini player
 - Sleep timer that fades out, or stop after the current track
+- Alarm that starts the music at a set time, while Needledrop is open and the computer is awake
 - Choice of output device
 - Media keys and desktop player controls on Linux (MPRIS)
 
+![Album covers on one wall](docs/albums.png)
+
 ![Full-screen view with cover, lyrics and analyzer](docs/fullscreen.png)
 
-**Radio**
+**Phone remote**
 
-![Radio tab with a station playing](docs/radio.png)
+<img src="docs/phone.png" width="260" alt="Phone page with cover, controls and the next tracks">
+
+- Turn it on in Settings, Phone, and scan the QR code. There is no app to install
+- Play, skip, seek, volume, search your collection and add to the queue
+- Your phone must be on the same network as the computer. If Windows asks, allow Needledrop on private networks
+- The address holds a secret key, and one click replaces it. The connection is plain http, so use it on a network you trust
+- It is off until you turn it on
+
+**Radio and podcasts**
+
+![Online tab with a radio station playing](docs/radio.png)
 
 - Search thousands of stations by name, genre or country, or play any MP3, AAC, OGG or FLAC stream address
 - Keep the ones you like. The song name shows up when the station sends it
 - Record what you hear
+- Search podcasts or paste a feed address, and keep your favorites. Episodes are downloaded, so they play offline and carry on where you left them if they are over 20 minutes
 
 **Equalizer and analyzer**
 
 - Ten bands from 60 Hz to 16 kHz, −24 to +12 dB, with preamp and stereo balance
 - 18 presets, plus your own
-- Four analyzers: blocks, bars, turbine and level meter
+- Seven analyzers: blocks, bars, turbine, level meter, oscilloscope, spectrogram and stereo field
 
 **Mixer**
 
@@ -94,6 +116,7 @@ Needledrop goes online only when you ask it to:
 - Find lyrics online sends the title, artist, album and length of that track to lrclib.net
 - Find cover online sends the artist, album and title to the iTunes catalogue
 - Station search sends your search words to radio-browser.info, and playing a station connects to that station
+- Podcast search sends your search words to the Apple Podcasts directory. Opening a podcast or an episode connects to the server that hosts it
 
 ## Keyboard
 
@@ -103,7 +126,10 @@ Needledrop goes online only when you ask it to:
 | N, P | Next, previous track |
 | ← → | Seek 5 seconds |
 | Ctrl+↑ ↓ | Volume |
+| Ctrl+K | Find a track, playlist or command |
+| Ctrl+G | Album covers |
 | E | Equalizer |
+| R | Sound effects |
 | F11 | Full-screen view |
 | Ctrl+M | Mini player |
 | , . | Slower, faster |

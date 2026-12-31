@@ -11,7 +11,7 @@ pub const F_MAX: f32 = 20000.0;
 pub struct Spectrum {
     fft: Arc<dyn Fft<f32>>,
     window: Vec<f32>,
-    frames: Vec<[f32; 2]>,
+    pub frames: Vec<[f32; 2]>,
     work: Vec<Complex<f32>>,
     pub raw: [f32; BARS],
     pub level: Vec<f32>,

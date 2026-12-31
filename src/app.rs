@@ -8,7 +8,9 @@ use crate::library::{self, Lyrics, Track};
 use crate::media::{self, Media, Remote};
 use crate::midi::{Action, Midi};
 use crate::playlist::{Column, Entry, Playlist};
+use crate::podcast::{Episode, Show};
 use crate::radio::{Live, Station};
+use crate::room::MOODS;
 use crate::spectrum::Spectrum;
 use crate::theme::*;
 use crate::widgets::*;
@@ -25,23 +27,32 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod air;
+mod casts;
 mod collection;
+mod comfort;
 mod dj;
 mod equalizer;
 mod extras;
+mod finder;
+mod link;
 mod mixer;
 mod player;
 mod rig;
 mod table;
 mod tools;
+mod wall;
 
 use air::{OnAir, Radio};
 use collection::{By, Shelf};
 use dj::{Marks, Pads, PERIODS};
+use casts::Casts;
 use extras::Editor;
+use finder::Finder;
+use link::Link;
 use mixer::eq_db;
 use rig::Rig;
 use tools::{shades, Blend, Rule, Tape};
+use wall::{Hang, Wall};
 
 const PRELOAD: f32 = 8.0;
 
@@ -122,6 +133,17 @@ struct Saved {
     days: Vec<(u32, f32)>,
     accent: usize,
     carry_on: bool,
+    mood: [f32; MOODS],
+    skip_silence: bool,
+    endless: bool,
+    alarm: Option<String>,
+    alarm_text: String,
+    wall: bool,
+    hang: Hang,
+    casting: bool,
+    podcasts: Vec<Show>,
+    phone: bool,
+    phone_key: String,
 }
 
 impl Default for Saved {
@@ -173,6 +195,17 @@ impl Default for Saved {
             days: Vec::new(),
             accent: 0,
             carry_on: true,
+            mood: [0.0; MOODS],
+            skip_silence: false,
+            endless: false,
+            alarm: None,
+            alarm_text: "07:00".into(),
+            wall: false,
+            hang: Hang::Artist,
+            casting: false,
+            podcasts: Vec::new(),
+            phone: false,
+            phone_key: String::new(),
         }
     }
 }
@@ -208,6 +241,10 @@ enum Msg {
     Tagged(Vec<Arc<Track>>, Option<String>),
     Sample(usize, Arc<crate::deck::Reel>),
     SampleFile(usize, PathBuf),
+    Gone(u64, HashSet<u64>),
+    Shows(Result<Vec<Show>, String>),
+    Feed(String, Result<(Show, Vec<Episode>), String>),
+    Episode(String, Result<Arc<Track>, String>),
     Failed(String),
 }
 
@@ -254,6 +291,7 @@ struct Deck {
     seeking: Option<f32>,
     resume: f32,
     trim: f32,
+    lift: f32,
     high: f32,
     mid: f32,
     low: f32,
@@ -312,6 +350,7 @@ impl Default for Deck {
             seeking: None,
             resume: 0.0,
             trim: 0.0,
+            lift: 0.0,
             high: 0.0,
             mid: 0.0,
             low: 0.0,
@@ -405,6 +444,14 @@ pub struct Needledrop {
     rule: Option<Rule>,
     stats_open: bool,
     mini: Option<egui::Vec2>,
+    finder: Option<Finder>,
+    wall: Wall,
+    casts: Casts,
+    link: Link,
+    room_open: bool,
+    karaoke: bool,
+    alarm: Option<chrono::NaiveDateTime>,
+    waking: Option<Instant>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
 }
@@ -494,6 +541,8 @@ impl Needledrop {
         let (send, remotes) = channel();
         app.media = Media::new(&cc.egui_ctx, send);
         app.remotes = remotes;
+        app.plan_alarm();
+        app.open_link(&cc.egui_ctx);
         app.start(&cc.egui_ctx, args);
         app
     }
@@ -572,6 +621,14 @@ impl Needledrop {
             rule: None,
             stats_open: false,
             mini: None,
+            finder: None,
+            wall: Wall::default(),
+            casts: Casts::default(),
+            link: Link::default(),
+            room_open: false,
+            karaoke: false,
+            alarm: None,
+            waking: None,
             tx,
             rx,
         };
@@ -739,6 +796,10 @@ impl Needledrop {
                 Msg::Add(paths) => self.add(ctx, paths),
                 Msg::Notice(text) => self.notice = Some(text),
                 Msg::Failed(text) => self.error = Some(text),
+                Msg::Gone(list, gone) => self.missing_found(list, gone),
+                Msg::Shows(found) => self.shows_found(found),
+                Msg::Feed(url, feed) => self.feed_read(url, feed),
+                Msg::Episode(url, done) => self.episode_done(ctx, url, done),
                 Msg::Folder(path) => {
                     let folders = self.saved.folders.get_or_insert_default();
                     if !folders.contains(&path) {
@@ -896,9 +957,9 @@ impl Needledrop {
             self.sync_params();
             return true;
         }
-        let mut good = true;
+        let (mut good, gain) = (true, self.evenness(&track));
         if let Some(engine) = &mut self.engine {
-            match engine.load(d, &track.path, track.gain.unwrap_or(0.0), play) {
+            match engine.load(d, &track.path, gain, play) {
                 Ok(length) => {
                     if let Some(length) = length.filter(|_| self.decks[d].duration <= 0.0) {
                         self.decks[d].duration = length.as_secs_f32();
@@ -963,6 +1024,9 @@ impl Needledrop {
         deck.easing = false;
         deck.counted = false;
         deck.cued = false;
+        let lift = self.evenness(&track);
+        let deck = &mut self.decks[d];
+        deck.lift = lift;
         deck.track = Some(track);
         if self.saved.autogain {
             self.decks[d].trim = 0.0;
@@ -1339,8 +1403,9 @@ impl Needledrop {
             let Some(id) = same.or_else(|| self.upcoming(true)) else { return };
             let Some((list, at)) = self.find(id) else { return };
             let track = self.lists[list].entries[at].track.clone();
+            let gain = self.evenness(&track);
             let Some(e) = &mut self.engine else { return };
-            let generation = e.preload(live, &track.path, track.gain.unwrap_or(0.0)).unwrap_or(u32::MAX);
+            let generation = e.preload(live, &track.path, gain).unwrap_or(u32::MAX);
             self.preload = Some(Preload { generation, entry: id, cancelled: false });
         }
     }
@@ -1357,6 +1422,7 @@ impl Needledrop {
         e.rack.level.store(self.saved.sample_level.to_bits(), Ordering::Relaxed);
         e.rack.blend.store(self.saved.cue_mix.to_bits(), Ordering::Relaxed);
         e.shared.set_bypass_if_changed(self.bypass);
+        e.shared.set_mood(if self.saved.view == View::Player { self.saved.mood } else { [0.0; MOODS] });
         e.split.store(self.split && self.saved.view == View::Mixer, Ordering::Relaxed);
         let plain = Deck::default();
         let mixing = self.saved.view == View::Mixer;
@@ -1408,7 +1474,7 @@ impl Needledrop {
                 (Param::FxPeriod, beat * PERIODS[deck.fx_beats]),
                 (Param::Grid, self.grid(d).map_or(0.0, |g| g.offset)),
                 (Param::Listen, on(deck.listen)),
-                (Param::Vocal, on(deck.vocal)),
+                (Param::Vocal, on(deck.vocal || (player && self.karaoke && !self.bypass))),
                 (Param::ReplayGain, on(self.saved.normalize)),
             ] {
                 e.decks[d].set(param, value);
@@ -1418,7 +1484,9 @@ impl Needledrop {
 
     fn advance(&mut self, ctx: &egui::Context, dt: f32) {
         self.listen_in();
+        self.keep_going();
         self.follow(ctx);
+        self.skip_silence(ctx);
         self.repeat_part();
         self.note_tape();
         self.log_listening(dt);
@@ -1427,6 +1495,7 @@ impl Needledrop {
             self.count_play(d);
         }
         self.doze(ctx);
+        self.rouse(ctx);
         self.match_mix();
         for deck in &mut self.decks {
             if deck.easing && !deck.sync {
@@ -1540,7 +1609,17 @@ impl Needledrop {
         let combo = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
         let player = self.saved.view == View::Player;
         if player && combo(Modifiers::COMMAND, Key::F) {
-            ctx.memory_mut(|m| m.request_focus(Id::unique("playlist filter")));
+            let field = if self.saved.wall { "wall filter" } else { "playlist filter" };
+            ctx.memory_mut(|m| m.request_focus(Id::unique(field)));
+        }
+        if combo(Modifiers::COMMAND, Key::K) {
+            self.toggle_finder();
+        }
+        if player && combo(Modifiers::COMMAND, Key::G) {
+            self.saved.wall = !self.saved.wall;
+        }
+        if self.finder.is_some() {
+            return;
         }
         if ctx.memory(|m| m.focused().is_some()) {
             return;
@@ -1553,7 +1632,7 @@ impl Needledrop {
         if combo(Modifiers::COMMAND, Key::Z) {
             self.undo();
         }
-        if player {
+        if player && !self.saved.wall {
             self.table_keys(ctx);
         }
         let hit = |k: Key| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
@@ -1593,6 +1672,9 @@ impl Needledrop {
             }
             if hit(Key::A) {
                 self.mark_part();
+            }
+            if hit(Key::R) {
+                self.room_open = !self.room_open;
             }
             return;
         }
@@ -1653,6 +1735,7 @@ impl eframe::App for Needledrop {
         self.receive(ctx);
         self.obey(ctx);
         self.obey_midi(ctx);
+        self.serve_phone(ctx);
         self.reconnect(ctx);
         self.advance(ctx, self.dt);
         self.sync_params();
@@ -1699,6 +1782,7 @@ impl eframe::App for Needledrop {
         self.keys(&ctx);
         if self.stage {
             self.stage(ui);
+            self.finder_window(&ctx);
             return;
         }
         let size = ctx.content_rect().size();
@@ -1729,6 +1813,8 @@ impl eframe::App for Needledrop {
         self.tag_window(&ctx);
         self.rule_window(&ctx);
         self.stats_window(&ctx);
+        self.room_window(&ctx);
+        self.finder_window(&ctx);
         if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
             let rect = ctx.content_rect();
             let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, Id::unique("drop")));
@@ -1867,11 +1953,16 @@ mod tests {
             app.stats_open = true;
             app.saved.stations = vec![Station { name: "One".into(), url: "http://localhost/".into(), about: "Jazz".into() }];
             app.queue = app.lists[0].entries.iter().take(3).map(|e| e.id).collect();
-            for (page, tab) in [Tab::Collection, Tab::Radio, Tab::Queue, Tab::Playing].into_iter().enumerate() {
+            for (page, tab) in [Tab::Collection, Tab::Radio, Tab::Queue, Tab::Playing, Tab::Radio].into_iter().enumerate() {
+                app.saved.casting = page == 4;
+                app.saved.wall = page % 2 == 0;
+                app.saved.analyzer = KINDS[page + 3].0;
+                app.room_open = true;
+                app.finder = Some(Finder::default());
                 app.saved.tab = tab;
                 app.settings_page = page;
                 app.rule = Some(Rule::default());
-                app.saved.desk = [Desk::Waves, Desk::Equalizer, Desk::Sampler, Desk::Waves][page];
+                app.saved.desk = [Desk::Waves, Desk::Equalizer, Desk::Sampler][page % 3];
                 app.stage = page == 1 && view == View::Player;
                 app.equalizer_open = true;
                 app.settings_open = true;
@@ -1892,7 +1983,7 @@ mod tests {
         app.insert(0, None, tracks);
         app.open(&ctx, 0, app.lists[0].entries[0].id, true);
         run(&ctx, &mut app, &mut console, 0.2);
-        let mut tap = |app: &mut Needledrop, modifiers: Modifiers| {
+        let tap = |app: &mut Needledrop, modifiers: Modifiers| {
             let key = |pressed| Event::Key { key: Key::M, physical_key: None, pressed, repeat: false, modifiers };
             frame(&ctx, app, SIZE, vec![Event::ModifiersChanged(modifiers), key(true), key(false)]);
         };
@@ -1902,6 +1993,140 @@ mod tests {
         assert!(app.mini.is_none() && app.mix.is_none());
         tap(&mut app, Modifiers::NONE);
         assert!(app.mini.is_none() && app.mix.is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn tone(path: &Path, parts: &[(f32, f32)]) -> Arc<Track> {
+        let sound: Vec<i16> = parts
+            .iter()
+            .flat_map(|(secs, level)| (0..(secs * 8000.0) as usize).map(move |i| ((i as f32 * 0.3).sin() * level * 32000.0) as i16))
+            .collect();
+        let size = sound.len() as u32 * 2;
+        let mut wav = [b"RIFF", (36 + size).to_le_bytes().as_slice(), b"WAVEfmt ", &16u32.to_le_bytes()].concat();
+        wav.extend([1u8, 0, 1, 0, 0x40, 0x1f, 0, 0, 0x80, 0x3e, 0, 0, 2, 0, 16, 0]);
+        wav.extend([b"data".as_slice(), &size.to_le_bytes()].concat());
+        wav.extend(sound.iter().flat_map(|s| s.to_le_bytes()));
+        std::fs::write(path, wav).unwrap();
+        Arc::new(Track::read(path.to_path_buf()))
+    }
+
+    fn learned(ctx: &egui::Context, app: &mut Needledrop) {
+        let start = Instant::now();
+        while app.analysis(app.live).is_none() && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(5));
+            app.receive(ctx);
+        }
+    }
+
+    #[test]
+    fn silence_at_both_ends_is_skipped_only_when_asked() {
+        let dir = folder("quiet");
+        for skip in [true, false] {
+            let (ctx, mut app, mut console) = setup(View::Player);
+            app.saved.skip_silence = skip;
+            let tracks = vec![tone(&dir.join("a.wav"), &[(3.0, 0.0), (4.0, 0.5), (5.0, 0.0)]), tone(&dir.join("b.wav"), &[(20.0, 0.5)])];
+            app.insert(0, None, tracks);
+            let ids: Vec<u64> = app.lists[0].entries.iter().map(|e| e.id).collect();
+            app.open(&ctx, 0, ids[0], true);
+            learned(&ctx, &mut app);
+            run(&ctx, &mut app, &mut console, 0.5);
+            assert_eq!(app.position(0) > 2.8, skip, "{}", app.position(0));
+            run(&ctx, &mut app, &mut console, 5.0);
+            assert_eq!(app.decks[0].entry == Some(ids[1]), skip);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_music_keeps_going_with_tracks_like_the_last_one() {
+        let dir = folder("endless");
+        let (ctx, mut app, mut console) = setup(View::Player);
+        let genre = |name: &str, genre: &str| Arc::new(Track { genre: genre.into(), ..(*tone(&dir.join(name), &[(4.0, 0.5)])).clone() });
+        let first = genre("first.wav", "Jazz");
+        let mut shelf = vec![first.clone()];
+        shelf.extend((0..5).map(|i| genre(&format!("jazz{i}.wav"), "jazz")));
+        shelf.extend((0..5).map(|i| genre(&format!("rock{i}.wav"), "Rock")));
+        app.shelf.fill(shelf);
+        app.insert(0, None, vec![first]);
+        let id = app.lists[0].entries[0].id;
+        app.open(&ctx, 0, id, true);
+        run(&ctx, &mut app, &mut console, 0.2);
+        assert_eq!(app.lists[0].entries.len(), 1);
+        app.saved.endless = true;
+        run(&ctx, &mut app, &mut console, 5.0);
+        assert_eq!(app.lists[0].entries.len(), 6);
+        assert!(app.lists[0].entries.iter().all(|e| e.track.genre.eq_ignore_ascii_case("jazz")));
+        assert!(app.playing(0) && app.decks[0].entry != Some(id));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_finder_runs_commands_and_plays_or_queues_tracks() {
+        let dir = folder("finder");
+        let (ctx, mut app, _console) = setup(View::Player);
+        app.shelf.fill(vec![tone(&dir.join("Alpha.wav"), &[(2.0, 0.5)]), tone(&dir.join("Beta.wav"), &[(2.0, 0.5)])]);
+        let tap = |app: &mut Needledrop, key: Key, modifiers: Modifiers| {
+            let event = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+            frame(&ctx, app, SIZE, vec![Event::ModifiersChanged(modifiers), event(true), event(false)]);
+        };
+        let ctrl = Modifiers::COMMAND | Modifiers::CTRL;
+        let find = |app: &mut Needledrop, text: &str, modifiers| {
+            tap(app, Key::K, ctrl);
+            assert!(app.finder.is_some());
+            frame(&ctx, app, SIZE, vec![]);
+            frame(&ctx, app, SIZE, vec![Event::Text(text.into())]);
+            frame(&ctx, app, SIZE, vec![]);
+            tap(app, Key::Enter, modifiers);
+            assert!(app.finder.is_none(), "{text}");
+        };
+        find(&mut app, "alph", Modifiers::NONE);
+        assert_eq!(app.decks[0].track.as_ref().unwrap().title, "Alpha");
+        find(&mut app, "beta", ctrl);
+        assert_eq!(app.queue, [app.lists[0].entries[1].id]);
+        find(&mut app, "album cov", Modifiers::NONE);
+        assert!(app.saved.wall);
+        tap(&mut app, Key::K, ctrl);
+        tap(&mut app, Key::Escape, Modifiers::NONE);
+        assert!(app.finder.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_phone_can_only_do_what_it_should() {
+        let dir = folder("phone");
+        let (ctx, mut app, _console) = setup(View::Player);
+        let track = tone(&dir.join("Alpha.wav"), &[(9.0, 0.5)]);
+        app.shelf.fill(vec![track.clone()]);
+        app.phone_do(&ctx, "play", &track.path.to_string_lossy());
+        app.phone_do(&ctx, "jump", "999");
+        assert!(app.decks[0].track.is_none());
+        app.phone_do(&ctx, "volume", "NaN");
+        assert_eq!(app.saved.volume, 0.8);
+        app.phone_do(&ctx, "volume", "7");
+        assert_eq!(app.saved.volume, 1.0);
+        let list: serde_json::Value = serde_json::from_str(&app.phone_find("alp")).unwrap();
+        app.phone_do(&ctx, "play", list[0]["id"].as_str().unwrap());
+        assert_eq!(app.decks[0].track.as_ref().unwrap().title, "Alpha");
+        app.phone_do(&ctx, "nonsense", "");
+        assert_eq!(app.phone_find(""), "[]");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn effects_work_in_the_player_and_not_in_the_mixer() {
+        let dir = folder("mood");
+        let (ctx, mut app, mut console) = setup(View::Player);
+        app.insert(0, None, vec![tone(&dir.join("a.wav"), &[(9.0, 0.3)])]);
+        app.open(&ctx, 0, app.lists[0].entries[0].id, true);
+        app.saved.mood[crate::room::ORBIT] = 1.0;
+        let apart = |app: &mut Needledrop, console: &mut Console| {
+            run(&ctx, app, console, 1.0);
+            let out: Vec<f32> = console.by_ref().take(4000).collect();
+            out.chunks(2).map(|f| (f[0] - f[1]).abs()).fold(0.0, f32::max)
+        };
+        assert!(apart(&mut app, &mut console) > 0.02);
+        app.show_view(View::Mixer);
+        assert!(apart(&mut app, &mut console) < 0.001);
         let _ = std::fs::remove_dir_all(dir);
     }
 

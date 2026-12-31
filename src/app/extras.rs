@@ -143,8 +143,17 @@ impl Needledrop {
             if ui.button("Shuffle the order").clicked() {
                 self.shuffle_order();
             }
+            if ui.button("Put in mixing order").on_hover_text("By tempo and key").clicked() {
+                self.mixing_order();
+            }
             if ui.button("Remove duplicates").clicked() {
                 self.drop_duplicates();
+            }
+            if ui.button("Remove missing files").clicked() {
+                self.look_for_missing(&ctx);
+            }
+            if ui.button("Copy files to a folder").clicked() {
+                self.copy_files(&ctx, false);
             }
             if ui.button("Measure tempo and key").clicked() {
                 self.measure(&ctx);
@@ -259,29 +268,36 @@ impl Needledrop {
     }
 
     pub fn sleep_button(&mut self, ui: &mut Ui) {
-        let on = self.sleep.is_some() || self.stop_after;
+        let set = self.sleep.is_some() || self.stop_after;
+        let on = set || self.alarm.is_some();
         let left = self.sleep.map(|s| s.saturating_duration_since(Instant::now()).as_secs_f32());
         let label = match (left, self.stop_after) {
             (Some(s), _) => format!("Sleep timer, {} left", clock(s)),
             (_, true) => "Stops after this track".into(),
-            _ => "Sleep timer".into(),
+            _ if self.alarm.is_some() => "Sleep timer and alarm, the alarm is on".into(),
+            _ => "Sleep timer and alarm".into(),
         };
         let r = icon_button(ui, Icon::Moon, &label, on);
-        egui::Popup::menu(&r).show(|ui| {
+        egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             for minutes in [15u64, 30, 45, 60, 90] {
                 if ui.button(format!("Stop in {minutes} minutes")).clicked() {
                     self.sleep = Some(Instant::now() + Duration::from_secs(minutes * 60));
                     self.set_stop_after(false);
+                    ui.close();
                 }
             }
             if ui.button("Stop after this track").clicked() {
                 self.sleep = None;
                 self.set_stop_after(true);
+                ui.close();
             }
-            if on && ui.button("Turn off").clicked() {
+            if set && ui.button("Turn off the sleep timer").clicked() {
                 self.sleep = None;
                 self.set_stop_after(false);
+                ui.close();
             }
+            ui.separator();
+            self.alarm_row(ui);
         });
     }
 

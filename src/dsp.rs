@@ -1,3 +1,4 @@
+use crate::room::{Room, MOODS};
 use std::f64::consts::PI;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
@@ -158,6 +159,7 @@ pub struct Shared {
     width: AtomicU32,
     comp: AtomicU32,
     volume: AtomicU32,
+    mood: [AtomicU32; MOODS],
     limiter: AtomicBool,
     bypass: AtomicBool,
     version: AtomicU64,
@@ -175,6 +177,7 @@ impl Shared {
             width: AtomicU32::new(1f32.to_bits()),
             comp: AtomicU32::new(0),
             volume: AtomicU32::new(0),
+            mood: Default::default(),
             limiter: AtomicBool::new(true),
             bypass: AtomicBool::new(false),
             version: AtomicU64::new(1),
@@ -221,6 +224,16 @@ impl Shared {
         self.bump();
     }
 
+    pub fn set_mood(&self, mood: [f32; MOODS]) {
+        let mut changed = false;
+        for (slot, value) in self.mood.iter().zip(mood) {
+            changed |= slot.swap(value.to_bits(), Ordering::Relaxed) != value.to_bits();
+        }
+        if changed {
+            self.bump();
+        }
+    }
+
     pub fn set_limiter(&self, on: bool) {
         self.limiter.store(on, Ordering::Relaxed);
         self.bump();
@@ -244,6 +257,8 @@ pub struct Master {
     balance: f32,
     width: f32,
     comp: f32,
+    room: Room,
+    mood: [f32; MOODS],
     limiter: bool,
     bypass: bool,
     detector: f32,
@@ -267,6 +282,8 @@ impl Master {
             balance: 0.0,
             width: 1.0,
             comp: 0.0,
+            room: Room::new(rate as f32),
+            mood: [0.0; MOODS],
             limiter: true,
             bypass: false,
             detector: 0.0,
@@ -297,6 +314,7 @@ impl Master {
         self.balance = load(&self.shared.balance);
         self.width = load(&self.shared.width);
         self.comp = load(&self.shared.comp);
+        self.mood = std::array::from_fn(|i| load(&self.shared.mood[i]));
         self.limiter = self.shared.limiter.load(Ordering::Relaxed);
         self.bypass = self.shared.bypass.load(Ordering::Relaxed);
     }
@@ -333,6 +351,9 @@ impl Master {
                 frame = [frame[0] * (1.0 - self.balance), frame[1] + frame[0] * self.balance];
             } else if self.balance < -0.001 {
                 frame = [frame[0] - frame[1] * self.balance, frame[1] * (1.0 + self.balance)];
+            }
+            if self.mood != [0.0; MOODS] {
+                frame = self.room.run(frame, &self.mood);
             }
         }
         if self.limiter || self.bypass {

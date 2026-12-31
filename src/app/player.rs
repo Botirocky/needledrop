@@ -18,7 +18,7 @@ impl Needledrop {
             .show(ui, |ui| self.sidebar(ui));
         egui::CentralPanel::no_frame()
             .frame(Frame::new().fill(BG).inner_margin(Margin { left: 16, right: 16, top: 12, bottom: 0 }))
-            .show(ui, |ui| self.playlists(ui));
+            .show(ui, |ui| if self.saved.wall { self.wall(ui) } else { self.playlists(ui) });
         self.equalizer_window(&ctx);
     }
 
@@ -28,13 +28,15 @@ impl Needledrop {
             mark(ui.painter(), rect);
             ui.label(RichText::new("Needledrop").font(medium(20.0)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
                 if icon_button(ui, Icon::Gear, "Settings", self.settings_open).clicked() {
                     self.settings_open = !self.settings_open;
                 }
-                if icon_button(ui, Icon::Refresh, "Rescan the collection", self.shelf.scanning).clicked()
-                    && !self.shelf.scanning
-                {
-                    self.rescan(ui.ctx());
+                if icon_button(ui, Icon::Grid, "Album covers (Ctrl+G)", self.saved.wall).clicked() {
+                    self.saved.wall = !self.saved.wall;
+                }
+                if icon_button(ui, Icon::Search, "Find anything (Ctrl+K)", false).clicked() {
+                    self.toggle_finder();
                 }
             });
         });
@@ -42,7 +44,7 @@ impl Needledrop {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let width = (ui.available_width() - 12.0) / 4.0;
-            let tabs = [(Tab::Collection, "Collection", 14.0), (Tab::Radio, "Radio", -8.0), (Tab::Queue, "Queue", -6.0), (Tab::Playing, "Playing", 0.0)];
+            let tabs = [(Tab::Collection, "Collection", 14.0), (Tab::Radio, "Online", -8.0), (Tab::Queue, "Queue", -6.0), (Tab::Playing, "Playing", 0.0)];
             for (which, name, extra) in tabs {
                 if wide_tab(ui, name, self.saved.tab == which, width + extra).clicked() {
                     self.saved.tab = which;
@@ -52,7 +54,18 @@ impl Needledrop {
         ui.add_space(4.0);
         match self.saved.tab {
             Tab::Collection => self.collection(ui),
-            Tab::Radio => self.radio(ui),
+            Tab::Radio => {
+                let width = ui.available_width();
+                let (row, _) = ui.allocate_exact_size(vec2(width, 26.0), Sense::hover());
+                for (i, (casting, name)) in [(false, "Radio"), (true, "Podcasts")].into_iter().enumerate() {
+                    let w = (width - 4.0) / 2.0;
+                    let at = Rect::from_min_size(row.min + vec2((w + 4.0) * i as f32, 0.0), vec2(w, 26.0));
+                    if pad(ui, at, Id::unique(("online", i)), name, false, self.saved.casting == casting, "").clicked() {
+                        self.saved.casting = casting;
+                    }
+                }
+                if self.saved.casting { self.podcasts(ui) } else { self.radio(ui) }
+            }
             Tab::Queue => self.up_next(ui),
             Tab::Playing => self.now_playing(ui),
         }
@@ -201,9 +214,7 @@ impl Needledrop {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.add_space(((mid.width() - 5.0 * 36.0 - 24.0) / 2.0).max(0.0));
                 if icon_button(ui, Icon::Shuffle, "Shuffle", self.saved.shuffle).clicked() {
-                    self.saved.shuffle = !self.saved.shuffle;
-                    self.played = self.decks[self.live].entry.into_iter().collect();
-                    self.replan();
+                    self.toggle_shuffle();
                 }
                 if icon_button(ui, Icon::Prev, "Previous (P)", false).clicked() {
                     self.previous(&ctx);
@@ -369,7 +380,7 @@ impl Needledrop {
         });
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            for (page, name) in ["General", "Sound devices", "MIDI controller", "Keyboard"].into_iter().enumerate() {
+            for (page, name) in ["General", "Sound", "MIDI", "Keyboard", "Phone"].into_iter().enumerate() {
                 if tab(ui, name, self.settings_page == page).clicked() {
                     self.settings_page = page;
                     if page == 1 || page == 2 {
@@ -383,8 +394,14 @@ impl Needledrop {
             1 => return self.sound_settings(ui),
             2 => return self.midi_settings(ui),
             3 => return self.key_settings(ui),
+            4 => return self.phone_settings(ui),
             _ => {}
         }
+        ScrollArea::vertical().max_height(420.0).show(ui, |ui| self.general_settings(ui));
+    }
+
+    fn general_settings(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
         ui.label(RichText::new("Music folders").font(medium(15.0)));
         let folders = self.saved.folders.clone().unwrap_or_default();
         for (i, folder) in folders.iter().enumerate() {
@@ -419,7 +436,9 @@ impl Needledrop {
                 self.blend_choice(ui, 84.0);
             });
         });
-        switch(ui, &mut self.saved.normalize, "Even out loudness", "Uses the ReplayGain values stored in your files");
+        switch(ui, &mut self.saved.normalize, "Even out loudness", "Uses the ReplayGain values in your files. Other tracks are measured the first time they play");
+        switch(ui, &mut self.saved.skip_silence, "Skip silence", "Jumps over silence at the start and end of tracks");
+        switch(ui, &mut self.saved.endless, "Keep the music going", "When the playlist ends, adds tracks from your collection that sound alike");
         if switch(ui, &mut self.saved.limiter, "Limiter", "Catches peaks so boosted bands do not distort").changed() {
             self.tune();
         }

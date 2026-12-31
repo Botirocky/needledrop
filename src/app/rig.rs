@@ -379,7 +379,7 @@ impl Needledrop {
     pub fn level_out(&mut self, d: usize) {
         let Some(track) = self.decks[d].track.as_ref().filter(|_| self.saved.autogain) else { return };
         if let Some(loud) = self.ledger.get(&track.path).loud {
-            let extra = if self.saved.normalize { track.gain.unwrap_or(0.0) } else { 0.0 };
+            let extra = if self.saved.normalize { self.decks[d].lift } else { 0.0 };
             self.decks[d].trim = (-14.0 - loud - extra).clamp(-12.0, 12.0);
         }
     }

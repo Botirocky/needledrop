@@ -12,6 +12,7 @@ pub struct Analysis {
     pub detail: Vec<[u8; 3]>,
     pub hop: f32,
     pub loud: f32,
+    pub sound: [f32; 2],
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
@@ -133,7 +134,10 @@ pub fn analyze(path: &Path) -> Option<Analysis> {
     power.sort_by(f32::total_cmp);
     let upper = &power[power.len() / 2..];
     let loud = 10.0 * (upper.iter().sum::<f32>() / upper.len().max(1) as f32).max(1e-9).log10();
-    Some(Analysis { wave, grid, key: tone(&thin, rate / 4.0), detail, hop, loud })
+    let first = hops.iter().position(|h| h[0] > 0.003).unwrap_or(0);
+    let last = hops.iter().rposition(|h| h[0] > 0.003).map_or(hops.len(), |i| i + 1);
+    let sound = [first as f32 * hop, last as f32 * hop];
+    Some(Analysis { sound, wave, grid, key: tone(&thin, rate / 4.0), detail, hop, loud })
 }
 
 pub fn landmarks(a: &Analysis, grid: Grid) -> Vec<f32> {
@@ -304,7 +308,7 @@ mod tests {
         let grid = Grid { bpm: 120.0, offset: 0.5 };
         let loud = |t: f32| if (32.5..64.5).contains(&t) || t > 96.5 { [220, 200, 120] } else { [90, 20, 60] };
         let detail = (0..12800).map(|i| loud(i as f32 * 0.01)).collect();
-        let a = Analysis { wave: vec![], grid: Some(grid), key: None, detail, hop: 0.01, loud: 0.0 };
+        let a = Analysis { wave: vec![], grid: Some(grid), key: None, detail, hop: 0.01, loud: 0.0, sound: [0.0; 2] };
         let found = landmarks(&a, grid);
         assert_eq!(found.len(), 4, "{found:?}");
         assert!(found.iter().zip([0.5, 32.5, 64.5, 96.5]).all(|(a, b)| (a - b).abs() < 0.1), "{found:?}");

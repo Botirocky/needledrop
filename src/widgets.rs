@@ -34,6 +34,7 @@ pub enum Icon {
     Expand,
     Menu,
     Up,
+    Grid,
 }
 
 pub fn paint_icon(p: &egui::Painter, c: Pos2, icon: Icon, color: Color32) {
@@ -137,6 +138,11 @@ pub fn paint_icon(p: &egui::Painter, c: Pos2, icon: Icon, color: Color32) {
         Icon::Menu => {
             for y in [-4.5, 0.0, 4.5] {
                 line(&[(-6.0, y), (6.0, y)]);
+            }
+        }
+        Icon::Grid => {
+            for (x, y) in [(-6.5, -6.5), (1.0, -6.5), (-6.5, 1.0), (1.0, 1.0)] {
+                p.rect_stroke(Rect::from_min_size(at(x, y), vec2(5.5, 5.5)), 1.0, s, StrokeKind::Middle);
             }
         }
         Icon::Up => {
