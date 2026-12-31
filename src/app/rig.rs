@@ -329,6 +329,8 @@ impl Needledrop {
         if text_button(ui, Some(Icon::Refresh), "Look again", false).clicked() {
             self.look_for_gear(&ctx);
         }
+        ui.add_space(12.0);
+        self.bleep_settings(ui);
     }
 
     pub fn midi_settings(&mut self, ui: &mut Ui) {

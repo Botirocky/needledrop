@@ -6,7 +6,8 @@ const SHOWN: usize = 9;
 
 type Run = fn(&mut Needledrop, &egui::Context);
 
-const COMMANDS: [(&str, &str, Run); 47] = [
+const COMMANDS: [(&str, &str, Run); 48] = [
+    ("Bleep explicit words on or off", "X", |a, c| a.toggle_bleep(c)),
     ("Drum machine", "", |a, _| {
         a.show_view(View::Mixer);
         a.saved.desk = Desk::Drums;

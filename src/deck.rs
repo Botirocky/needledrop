@@ -4,7 +4,7 @@ use rodio::Source;
 use std::collections::VecDeque;
 use std::f32::consts::FRAC_PI_2;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 #[derive(Clone, Copy)]
@@ -36,9 +36,10 @@ pub enum Param {
     Listen,
     Vocal,
     Snap,
+    Bleep,
 }
 
-const PARAMS: usize = 27;
+const PARAMS: usize = 28;
 const NO_HOLD: u64 = u64::MAX;
 const FADE: u32 = 256;
 pub const REEL_MINUTES: usize = 25;
@@ -429,6 +430,7 @@ pub struct DeckShared {
     levels: [AtomicU32; PARTS],
     aims: [AtomicU32; PARTS],
     pub meter: [AtomicU32; 2],
+    covers: Mutex<Vec<[f32; 2]>>,
 }
 
 impl DeckShared {
@@ -449,6 +451,7 @@ impl DeckShared {
             levels: std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())),
             aims: std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())),
             meter: Default::default(),
+            covers: Default::default(),
         };
         for (p, v) in [(Param::Trim, 1.0), (Param::Fader, 1.0), (Param::Cross, 1.0), (Param::Speed, 1.0), (Param::EchoTime, 0.375), (Param::Pitch, 1.0), (Param::FxPeriod, 0.5)] {
             shared.set(p, v);
@@ -466,6 +469,11 @@ impl DeckShared {
         for (slot, v) in self.levels.iter().zip(levels).chain(self.aims.iter().zip(aims)) {
             slot.store(v.to_bits(), Ordering::Relaxed);
         }
+    }
+
+    pub fn cover(&self, spans: Vec<[f32; 2]>) {
+        let old = std::mem::replace(&mut *self.covers.lock().unwrap(), spans);
+        drop(old);
     }
 
     pub fn levels(&self) -> [f32; PARTS] {
@@ -945,7 +953,42 @@ pub struct Strip {
     listen: f32,
     vocal: f32,
     bass: f32,
+    covered: bool,
+    cover: f32,
+    bleep: Bleep,
     pub phones: [f32; 2],
+}
+
+#[derive(Default)]
+struct Bleep {
+    phase: f32,
+    age: f32,
+    seed: u32,
+}
+
+impl Bleep {
+    fn run(&mut self, kind: u32, rate: f32) -> f32 {
+        self.age += 1.0 / rate;
+        let turn = |hz: f32, phase: f32| (phase + hz / rate).fract();
+        match kind {
+            1 => {
+                self.phase = turn(1000.0, self.phase);
+                (std::f32::consts::TAU * self.phase).sin() * 0.2
+            }
+            2 => {
+                self.phase = turn(155.0, self.phase);
+                if self.phase < 0.5 { 0.14 } else { -0.14 }
+            }
+            3 => {
+                let hand = (std::f32::consts::TAU * 3.5 * self.age).sin().abs();
+                self.seed = self.seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                self.phase = turn(200.0 + 1900.0 * hand, self.phase);
+                let hiss = (self.seed >> 16) as f32 / 32768.0 - 1.0;
+                ((self.phase * 2.0 - 1.0) * 0.16 + hiss * 0.08) * hand
+            }
+            _ => 0.0,
+        }
+    }
 }
 
 impl Strip {
@@ -975,6 +1018,9 @@ impl Strip {
             listen: 0.0,
             vocal: 0.0,
             bass: 0.0,
+            covered: false,
+            cover: 0.0,
+            bleep: Bleep::default(),
             phones: [0.0; 2],
         }
     }
@@ -1021,7 +1067,13 @@ impl Strip {
             levels: self.shared.levels(),
             aims: std::array::from_fn(|p| load(&self.shared.aims[p])),
         };
-        if get(Param::Vocal) > 0.5 {
+        if get(Param::Bleep) < 0.5 || self.drive.levels[VOCALS] <= 0.0 {
+            self.covered = false;
+        } else if let Ok(covers) = self.shared.covers.try_lock() {
+            let at = self.shared.position();
+            self.covered = covers.iter().any(|[from, to]| (*from..*to).contains(&at));
+        }
+        if get(Param::Vocal) > 0.5 || self.covered {
             self.drive.levels[VOCALS] = 0.0;
         }
         let target = self.shared.get(Param::Filter);
@@ -1137,8 +1189,18 @@ impl Strip {
         self.vocal += (self.shared.get(Param::Vocal) - self.vocal) * 0.002;
         let mid = (buses[1][0] + buses[1][1]) * 0.5;
         self.bass += (mid - self.bass) * (std::f32::consts::TAU * 180.0 / self.rate).min(1.0);
-        if self.vocal > 0.001 {
-            buses[1] = buses[1].map(|s| s - (mid - self.bass) * self.vocal * (1.0 - split));
+        self.cover += (self.covered as u8 as f32 - self.cover) * (480.0 / self.rate).min(1.0);
+        let cut = self.vocal.max(self.cover);
+        if cut > 0.001 {
+            buses[1] = buses[1].map(|s| s - (mid - self.bass) * cut * (1.0 - split));
+        }
+        let mut bleep = 0.0;
+        if self.cover > 0.001 {
+            let left = 1.0 - self.cover * (1.0 - split) * 0.8;
+            buses = buses.map(|b| b.map(|s| s * left));
+            bleep = self.bleep.run(self.shared.get(Param::Bleep) as u32, self.rate) * self.cover * self.gate;
+        } else {
+            self.bleep = Bleep { seed: 1, ..Default::default() };
         }
         let mut shaped = [0.0; 4];
         for (c, s) in buses.as_flattened().iter().enumerate() {
@@ -1152,7 +1214,7 @@ impl Strip {
             shaped[c] = x as f32;
         }
         let [l, r, wet_l, wet_r] = shaped;
-        let clean = [l, r];
+        let clean = [l + bleep, r + bleep];
         let aimed = self.effect.run(kind, amount, phase, period, self.rate, [wet_l, wet_r]);
         self.phones = std::array::from_fn(|c| (clean[c] + aimed[c]) * self.listen);
         let mut frame = [0.0; 2];
@@ -1202,6 +1264,30 @@ mod tests {
             (re + s * cos, im + s * sin)
         });
         (re * re + im * im).sqrt() * 2.0 / out.len() as f32
+    }
+
+    #[test]
+    fn a_covered_word_loses_only_the_vocals_when_stems_are_ready() {
+        for split in [true, false] {
+            let shared = DeckShared::new();
+            let mut strip = Strip::new(shared.clone(), 48000);
+            strip.swap(Some(ramp(10, 44100)), true, 1);
+            let whole = parted(20);
+            strip.give(if split { whole } else { Arc::new(Reel::synth((0..44100 * 20).map(|i| [(i as f32 * 0.2849).sin() * 0.3; 2]).collect(), 44100)) }, 1);
+            shared.cover(vec![[2.0, 3.0]]);
+            shared.set(Param::Bleep, 1.0);
+            let mut pull = |n: usize| (0..n).map(|_| strip.run()[0]).collect::<Vec<f32>>();
+            pull(48000);
+            let before = pull(24000);
+            pull(28800);
+            let inside = pull(24000);
+            pull(48000);
+            let after = pull(24000);
+            assert!(strength(&before, 2000.0) > 0.25 && strength(&before, 1000.0) < 0.01);
+            assert!(strength(&inside, 2000.0) < 0.02 && (strength(&inside, 1000.0) - 0.2).abs() < 0.02, "{split} {}", strength(&inside, 2000.0));
+            assert!(!split || strength(&inside, 300.0) > 0.25);
+            assert!(strength(&after, 2000.0) > 0.25 && strength(&after, 1000.0) < 0.01);
+        }
     }
 
     #[test]

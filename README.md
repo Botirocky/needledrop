@@ -46,6 +46,7 @@ curl -fsSL https://github.com/Botirocky/needledrop/releases/latest/download/inst
 - ReplayGain, with measured loudness for files that have no tags, and a limiter that keeps boosted bands from distorting
 - Waveform seek bar, cover art, and lyrics that follow the song when timed lyrics are available. Missing lyrics can be looked up on [LRCLIB](https://lrclib.net) with one click
 - Clickable track lists for long recordings that come with a .cue file
+- Bleep explicit words, in English and Hungarian, with a beep, buzzer, scratch or silence. Press X to turn it on or off. It needs timed lyrics, and works out where a word sits from the start of its line, so for full safety you can cover whole lines. Split tracks lose only the vocals under the bleep, other tracks get quieter too
 - Skip silence at the start and end of tracks
 - Keep the music going: when the playlist ends, similar tracks from your collection follow
 - Sound effects: headphone crossfeed, orbit, tape warmth, vinyl crackle and rain
@@ -151,7 +152,7 @@ Radio does not support HLS (`.m3u8`) streams.
 
 Needledrop goes online only when you ask it to:
 
-- Find lyrics online sends the title, artist, album and length of that track to lrclib.net
+- Find lyrics online sends the title, artist, album and length of that track to lrclib.net. Look up missing lyrics, off by default, does the same for every track without timed lyrics while the bleep is on
 - Find cover online sends the artist, album and title to the iTunes catalogue
 - YouTube search sends your search words to YouTube, and playing a track or a playlist connects to YouTube
 - Getting stem separation connects to huggingface.co and pypi.org. Your music is never uploaded
@@ -176,6 +177,7 @@ Needledrop goes online only when you ask it to:
 | , . | Slower, faster |
 | A | Repeat a part: start, end, off |
 | B | Original sound on, off |
+| X | Bleep explicit words on, off |
 | Ctrl+F | Search the playlist |
 | Enter, Delete | Play, remove the selected tracks |
 | Ctrl+J | Jump to the current track |

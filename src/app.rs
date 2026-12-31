@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod air;
+mod bleep;
 mod casts;
 mod collection;
 mod comfort;
@@ -49,6 +50,7 @@ pub use air::credits;
 use air::{OnAir, Radio};
 use collection::{By, Shelf};
 use dj::{Marks, Pads, PERIODS};
+use bleep::Bleeper;
 use casts::Casts;
 use extras::Editor;
 use finder::Finder;
@@ -166,6 +168,7 @@ struct Saved {
     phone_key: String,
     stems: bool,
     score: Score,
+    bleep: Bleeper,
 }
 
 impl Default for Saved {
@@ -231,6 +234,7 @@ impl Default for Saved {
             phone_key: String::new(),
             stems: false,
             score: Score::default(),
+            bleep: Bleeper::default(),
         }
     }
 }
@@ -284,6 +288,7 @@ struct Deck {
     duration: f32,
     cover: Option<Cover>,
     lyrics: Lyrics,
+    covered: usize,
     on_air: Option<OnAir>,
     cues: [Option<f32>; 8],
     home: f32,
@@ -350,6 +355,7 @@ impl Default for Deck {
             duration: 0.0,
             cover: None,
             lyrics: Lyrics::default(),
+            covered: 0,
             on_air: None,
             cues: [None; 8],
             home: 0.0,
@@ -478,6 +484,7 @@ pub struct Needledrop {
     editor: Option<Editor>,
     talk: bool,
     jam: Jam,
+    looked_up: HashSet<PathBuf>,
     stage: bool,
     sleep: Option<Instant>,
     stop_after: bool,
@@ -658,6 +665,7 @@ impl Needledrop {
             editor: None,
             talk: false,
             jam: Jam::default(),
+            looked_up: HashSet::new(),
             stage: false,
             sleep: None,
             stop_after: false,
@@ -886,6 +894,7 @@ impl Needledrop {
                             for deck in self.decks.iter_mut().filter(|d| d.track.as_ref().is_some_and(|t| t.path == path)) {
                                 deck.lyrics = lyrics.clone();
                             }
+                            self.cover_up();
                         }
                         Err(e) => self.error = Some(e),
                     }
@@ -920,6 +929,8 @@ impl Needledrop {
                             });
                         }
                     }
+                    self.cover_up();
+                    (0..2).for_each(|d| self.look_up_words(ctx, d));
                 }
                 Msg::Thumb(key, image) => {
                     let texture = image.map(|i| ctx.load_texture("thumb", i, egui::TextureOptions::LINEAR));
@@ -1099,6 +1110,7 @@ impl Needledrop {
         let deck = &mut self.decks[d];
         deck.lift = lift;
         deck.track = Some(track);
+        self.cover_up();
         if self.saved.autogain {
             self.decks[d].trim = 0.0;
             self.level_out(d);
@@ -1566,6 +1578,7 @@ impl Needledrop {
                 (Param::Listen, on(deck.listen)),
                 (Param::Vocal, on(deck.vocal || (player && self.karaoke && !self.bypass))),
                 (Param::ReplayGain, on(self.saved.normalize)),
+                (Param::Bleep, self.bleep_kind()),
             ] {
                 e.decks[d].set(param, value);
             }
@@ -1757,6 +1770,9 @@ impl Needledrop {
         }
         if hit(Key::E) {
             self.equalizer_open = !self.equalizer_open && player;
+        }
+        if hit(Key::X) {
+            self.toggle_bleep(ctx);
         }
         if hit(Key::B) {
             self.bypass = !self.bypass;
@@ -2065,6 +2081,36 @@ mod tests {
             frame(ctx, app, SIZE, vec![]);
         }
         ctx.read_response(id).unwrap().rect.center()
+    }
+
+    #[test]
+    fn explicit_words_in_the_lyrics_are_covered_only_while_the_bleep_is_on() {
+        let dir = folder("bleep");
+        let (ctx, mut app, mut console) = setup(View::Player);
+        let tracks = silence(&mut app, &mut console, &dir, &["one.wav", "two.wav"]);
+        std::fs::write(dir.join("one.lrc"), "[00:01.00]Clean words here\n[00:03.00]Oh shit\n[00:05.00]Clean again").unwrap();
+        app.insert(0, None, tracks);
+        app.open(&ctx, 0, app.lists[0].entries[0].id, true);
+        let start = Instant::now();
+        while !app.decks[0].lyrics.synced {
+            app.receive(&ctx);
+            assert!(start.elapsed().as_secs() < 20);
+        }
+        let mut loudest = |app: &mut Needledrop, at: f32| {
+            app.seek(0, at);
+            app.sync_params();
+            console.by_ref().take(3200).for_each(drop);
+            console.by_ref().take(3200).fold(0f32, |m, s| m.max(s.abs()))
+        };
+        assert!(app.decks[0].covered == 0 && loudest(&mut app, 3.4) < 1e-4);
+        app.toggle_bleep(&ctx);
+        assert_eq!(app.decks[0].covered, 1);
+        assert!(loudest(&mut app, 3.4) > 0.02 && loudest(&mut app, 1.2) < 1e-3);
+        app.saved.bleep.sound = 3;
+        assert!(loudest(&mut app, 3.4) < 1e-3);
+        app.open(&ctx, 0, app.lists[0].entries[1].id, true);
+        assert_eq!(app.decks[0].covered, 0);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

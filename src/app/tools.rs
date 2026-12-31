@@ -24,6 +24,7 @@ const KEYS: [(&str, &[(&str, &str)]); 2] = [
             ("R", "Sound effects"),
             ("E", "Equalizer"),
             ("B", "Original sound on, off"),
+            ("X", "Bleep explicit words on, off"),
             (", .", "Slower, faster"),
             ("A", "Repeat a part: start, end, off"),
             ("Ctrl+F", "Search the playlist"),

@@ -4,6 +4,7 @@ mod analysis;
 mod analyzer;
 mod app;
 mod audio;
+mod censor;
 mod deck;
 mod dsp;
 mod groove;

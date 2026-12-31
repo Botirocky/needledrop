@@ -584,6 +584,11 @@ impl Needledrop {
                 if switch(ui, &mut self.saved.autogain, "Auto gain", "Set the trim so both decks are equally loud").changed() {
                     (0..2).for_each(|d| self.level_out(d));
                 }
+                let mut on = self.saved.bleep.on;
+                if switch(ui, &mut on, "Bleep", "Cover explicit words, found in the timed lyrics (X). More in Settings, Sound").changed() {
+                    let ctx = ui.ctx().clone();
+                    self.toggle_bleep(&ctx);
+                }
                 return;
             }
             for name in ["Zero", "Classical", "Club", "Dance", "Full Bass", "Pop", "Rock", "Soft", "Techno"] {
