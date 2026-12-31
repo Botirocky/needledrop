@@ -31,12 +31,14 @@ pub enum Action {
     StemLevel(usize, usize),
     Double,
     VocalsOver(usize),
+    Drums,
+    Pad(usize),
 }
 
 impl Action {
     pub fn all() -> Vec<Self> {
         use Action::*;
-        let mut out = vec![Cross, Master, Mix, Talk, Double];
+        let mut out = vec![Cross, Master, Mix, Talk, Double, Drums];
         for d in 0..2 {
             let single = [Play, Cue, Sync, Loop, Listen, Jog, Tempo, Volume, Trim, High, Mid, Low, Filter, Echo, Reverb, Effect];
             out.extend(single.map(|a| a(d)));
@@ -45,6 +47,7 @@ impl Action {
             out.extend((0..PARTS).flat_map(|p| [Stem(d, p), StemLevel(d, p)]));
         }
         out.extend((0..8).map(Sample));
+        out.extend((0..16).map(Pad));
         out
     }
 
@@ -78,6 +81,8 @@ impl Action {
             StemLevel(d, p) => deck(&format!("{} level", NAMES[p].to_lowercase()), d),
             Double => "Same track on both decks".into(),
             VocalsOver(d) => deck("vocals over the other deck", d),
+            Drums => "Drum machine on, off".into(),
+            Pad(i) => format!("Synth pad {}", i + 1),
         }
     }
 }

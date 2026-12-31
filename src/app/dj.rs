@@ -56,7 +56,7 @@ pub fn beats(v: f32) -> String {
 
 impl Needledrop {
     pub fn grid(&self, d: usize) -> Option<Grid> {
-        self.decks[d].grid.or(self.analysis(d)?.grid)
+        self.decks[d].grid.or_else(|| self.analysis(d)?.grid)
     }
 
     pub fn bpm(&self, d: usize) -> Option<f32> {
@@ -67,7 +67,7 @@ impl Needledrop {
         self.grid(d).map_or(0.5, |g| g.beat())
     }
 
-    fn key(&self, d: usize) -> Option<Tone> {
+    pub fn key(&self, d: usize) -> Option<Tone> {
         self.analysis(d)?.key.map(|k| k.shifted(self.decks[d].pitch))
     }
 

@@ -22,7 +22,7 @@ fn show_db(v: f32) -> String {
     format!("{} dB", signed(v))
 }
 
-fn show_percent(v: f32) -> String {
+pub fn show_percent(v: f32) -> String {
     format!("{:.0}%", v * 100.0)
 }
 
@@ -558,15 +558,25 @@ impl Needledrop {
         }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-            for (curve, name) in [(Desk::Waves, "Waveforms"), (Desk::Stems, "Stems"), (Desk::Touch, "Touch pads"), (Desk::Equalizer, "Equalizer"), (Desk::Sampler, "Sampler")] {
+            for (curve, name) in [
+                (Desk::Waves, "Waves"),
+                (Desk::Stems, "Stems"),
+                (Desk::Touch, "Touch"),
+                (Desk::Equalizer, "EQ"),
+                (Desk::Sampler, "Sampler"),
+                (Desk::Drums, "Drums"),
+                (Desk::Synth, "Synth"),
+            ] {
                 if text_button(ui, None, name, self.saved.desk == curve).clicked() {
                     self.saved.desk = curve;
                 }
             }
             ui.add_space(8.0);
-            if self.saved.desk == Desk::Stems {
-                self.stem_tools(ui);
-                return;
+            match self.saved.desk {
+                Desk::Stems => return self.stem_tools(ui),
+                Desk::Drums => return self.drum_tools(ui),
+                Desk::Synth => return self.synth_tools(ui),
+                _ => {}
             }
             if self.saved.desk != Desk::Equalizer {
                 switch(ui, &mut self.saved.quantize, "Quantize", "Cues and loops land on the beat");
@@ -584,12 +594,15 @@ impl Needledrop {
             }
         });
         let eq = spare.max(if self.saved.desk == Desk::Equalizer { 196.0 } else { 150.0 });
+        self.jam.mouse = 0;
         match self.saved.desk {
             Desk::Waves => self.waves(ui, eq),
             Desk::Equalizer => self.equalizer(ui, eq),
             Desk::Sampler => self.sampler(ui, eq),
             Desk::Stems => self.stem_desk(ui, eq),
             Desk::Touch => self.touch_desk(ui, eq),
+            Desk::Drums => self.drum_desk(ui, eq),
+            Desk::Synth => self.synth_desk(ui, eq),
         }
         self.console(ui);
         if let Some(e) = &self.error {

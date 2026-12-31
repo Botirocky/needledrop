@@ -1,5 +1,6 @@
 use crate::deck::{DeckShared, Reel, Stop, Stream, Strip};
 use crate::dsp::{Master, Shared};
+use crate::groove::{Band, Groove};
 use crate::radio::Live;
 use rodio::cpal::traits::{DeviceTrait, HostTrait};
 use rodio::cpal::{self, ErrorKind};
@@ -116,6 +117,7 @@ pub struct Console {
     shots: Receiver<(usize, Option<Arc<Reel>>)>,
     voices: [Option<Voice>; SLOTS],
     duck: f32,
+    band: Band,
     monitors: Receiver<Option<SyncSender<Chunk>>>,
     monitor: Option<SyncSender<Chunk>>,
     chunk: Chunk,
@@ -165,12 +167,17 @@ impl Iterator for Console {
                 }
             }
         }
+        if self.tick == 0 {
+            let strips = &self.strips;
+            self.band.follow(|d| strips.get(d).map(|s| s.position()));
+        }
         self.tick = (self.tick + 1) % 64;
         let (a, b) = (self.strips[0].run(), self.strips[1].run());
         let goal = if self.rack.duck.load(Ordering::Relaxed) { 0.22 } else { 1.0 };
         self.duck += (goal - self.duck) * 0.0004;
         let shots = self.sample();
-        let [mut l, mut r] = self.master.run(std::array::from_fn(|c| (a[c] + b[c]) * self.duck + shots[c]));
+        let band = self.band.run();
+        let [mut l, mut r] = self.master.run(std::array::from_fn(|c| (a[c] + b[c] + band[c]) * self.duck + shots[c]));
         if self.monitor.is_some() {
             let blend = f32::from_bits(self.rack.blend.load(Ordering::Relaxed));
             let main = [l, r];
@@ -302,6 +309,7 @@ pub struct Engine {
     monitors: Sender<Option<SyncSender<Chunk>>>,
     shots: Sender<(usize, Option<Arc<Reel>>)>,
     pub rack: Arc<Rack>,
+    pub groove: Arc<Groove>,
     lost: Arc<AtomicBool>,
     loads: Sender<Load>,
     reels: Sender<(usize, Arc<Reel>, u32)>,
@@ -372,6 +380,7 @@ impl Engine {
             blend: AtomicU32::new(0),
             sounding: Default::default(),
         });
+        let groove = Arc::new(Groove::default());
         let console = Console {
             strips: decks.clone().map(|d| Strip::new(d, rate.get())),
             master: Master::new(shared.clone(), rate.get()),
@@ -382,6 +391,7 @@ impl Engine {
             shots: shot_rx,
             voices: Default::default(),
             duck: 1.0,
+            band: Band::new(groove.clone(), rate.get()),
             monitors: monitor_rx,
             monitor: None,
             chunk: [[0.0; 2]; CHUNK],
@@ -398,6 +408,7 @@ impl Engine {
             monitors,
             shots,
             rack,
+            groove,
             lost: Default::default(),
             loads,
             reels,

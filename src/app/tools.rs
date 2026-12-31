@@ -43,6 +43,7 @@ const KEYS: [(&str, &[(&str, &str)]); 2] = [
             ("L", "Loop on, off"),
             ("I, O", "Loop in, loop out"),
             ("F1 to F8", "Play a sample"),
+            ("G", "Drum machine on, off"),
             ("V", "Vocals on, off"),
             ("Ctrl+1 to 6", "Vocals, drums, bass, guitar, piano, other on, off"),
             ("D", "Play the same track on both decks"),

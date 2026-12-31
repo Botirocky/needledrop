@@ -108,6 +108,19 @@ curl -fsSL https://github.com/Botirocky/needledrop/releases/latest/download/inst
 - The first use downloads about 155 MB: the [HT-Demucs](https://github.com/facebookresearch/demucs) model from Hugging Face and [ONNX Runtime](https://onnxruntime.ai) from PyPI
 - Works on 64-bit Intel and AMD computers, with tracks up to 15 minutes
 
+**Drum machine and synth**
+
+![The drum machine running in time with a deck](docs/drums.png)
+
+- Six drums and 16 steps, with four sets of sounds, nine ready-made patterns and swing
+- The drums follow the tempo and beat of the playing deck. When nothing plays, they keep their own tempo
+- A synth whose 16 pads hold only the notes of the track's key, so they fit the music. You can also pick the key yourself
+- Bass, pluck, organ, strings, lead and bells, with tone and an echo on the beat
+- Chords from one pad, held notes, and an arpeggio in time with the track
+- Play the pads with the mouse, the computer keyboard or a MIDI controller
+
+![The synth holding a chord](docs/synth.png)
+
 **Mixer**
 
 ![Two decks playing in the mixer](docs/mixer.png)
@@ -180,6 +193,7 @@ In the mixer:
 | L | Loop on, off |
 | I, O | Loop in, loop out |
 | F1 to F8 | Play a sample |
+| G | Drum machine on, off |
 | T | Talkover on, off |
 | K | Key lock on, off |
 | V | Vocals on, off |

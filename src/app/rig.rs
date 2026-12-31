@@ -253,6 +253,11 @@ impl Needledrop {
                 Some(false) => self.cue_up(d),
                 None => {}
             },
+            Action::Pad(i) => match edge {
+                Some(true) => self.jam.midi |= 1 << i,
+                Some(false) => self.jam.midi &= !(1 << i),
+                None => {}
+            },
             _ if !pressed => {}
             Action::Play(d) => self.toggle(ctx, d),
             Action::Sync(d) => self.toggle_sync(d),
@@ -265,6 +270,7 @@ impl Needledrop {
             Action::Stem(d, p) => self.flip_part(d, p),
             Action::Double => self.double(ctx),
             Action::VocalsOver(d) => self.lend_vocals(d),
+            Action::Drums => self.jam.drums = !self.jam.drums,
         }
     }
 

@@ -43,7 +43,7 @@ pub struct Tone {
     pub minor: bool,
 }
 
-const NOTES: [&str; 12] = ["C", "D♭", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B♭", "B"];
+pub const NOTES: [&str; 12] = ["C", "D♭", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B♭", "B"];
 
 impl Tone {
     pub fn shifted(self, by: i32) -> Self {

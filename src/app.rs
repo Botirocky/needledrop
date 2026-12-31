@@ -34,6 +34,7 @@ mod dj;
 mod equalizer;
 mod extras;
 mod finder;
+mod jam;
 mod link;
 mod mixer;
 mod parts;
@@ -51,6 +52,7 @@ use dj::{Marks, Pads, PERIODS};
 use casts::Casts;
 use extras::Editor;
 use finder::Finder;
+use jam::{Jam, Score};
 use link::Link;
 use mixer::eq_db;
 use parts::Crew;
@@ -97,6 +99,8 @@ enum Desk {
     Touch,
     Equalizer,
     Sampler,
+    Drums,
+    Synth,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -161,6 +165,7 @@ struct Saved {
     phone: bool,
     phone_key: String,
     stems: bool,
+    score: Score,
 }
 
 impl Default for Saved {
@@ -225,6 +230,7 @@ impl Default for Saved {
             phone: false,
             phone_key: String::new(),
             stems: false,
+            score: Score::default(),
         }
     }
 }
@@ -471,6 +477,7 @@ pub struct Needledrop {
     crew: Crew,
     editor: Option<Editor>,
     talk: bool,
+    jam: Jam,
     stage: bool,
     sleep: Option<Instant>,
     stop_after: bool,
@@ -650,6 +657,7 @@ impl Needledrop {
             crew: Crew::default(),
             editor: None,
             talk: false,
+            jam: Jam::default(),
             stage: false,
             sleep: None,
             stop_after: false,
@@ -1492,6 +1500,7 @@ impl Needledrop {
     }
 
     fn sync_params(&mut self) {
+        self.sync_jam();
         let Some(e) = &self.engine else { return };
         e.shared.set_volume(self.saved.volume * self.saved.volume * self.hush);
         e.rack.duck.store(self.talk && self.saved.view == View::Mixer, Ordering::Relaxed);
@@ -1717,6 +1726,7 @@ impl Needledrop {
         if ctx.memory(|m| m.focused().is_some()) {
             return;
         }
+        self.type_pads(ctx);
         for (key, by) in [(Key::ArrowUp, 0.05), (Key::ArrowDown, -0.05)] {
             if combo(Modifiers::COMMAND, key) || (!player && combo(Modifiers::NONE, key)) {
                 self.saved.volume = (self.saved.volume + by).clamp(0.0, 1.0);
@@ -1770,6 +1780,9 @@ impl Needledrop {
                 self.room_open = !self.room_open;
             }
             return;
+        }
+        if hit(Key::G) {
+            self.jam.drums = !self.jam.drums;
         }
         if hit(Key::M) {
             self.start_mix(ctx, false);
@@ -1862,7 +1875,7 @@ impl eframe::App for Needledrop {
                     self.error = Some("Cannot seek in this file".into());
                 }
             }
-            busy |= self.any_sample();
+            busy |= self.any_sample() || self.jamming();
             busy |= self.decks.iter().any(|d| d.on_air.as_ref().is_some_and(|o| o.connecting));
             busy |= e.recording() || self.decks.iter().any(|d| d.hold.is_some());
         }
@@ -2047,6 +2060,61 @@ mod tests {
         assert_eq!(app.cross, 1.0);
     }
 
+    fn center(ctx: &egui::Context, app: &mut Needledrop, id: Id) -> Pos2 {
+        for _ in 0..3 {
+            frame(ctx, app, SIZE, vec![]);
+        }
+        ctx.read_response(id).unwrap().rect.center()
+    }
+
+    #[test]
+    fn drums_and_synth_follow_the_live_deck_and_the_mouse() {
+        let dir = folder("jam");
+        let (ctx, mut app, mut console) = setup(View::Mixer);
+        let tracks = silence(&mut app, &mut console, &dir, &["one.wav"]);
+        let grid = Some(Grid { bpm: 100.0, offset: 0.2 });
+        app.saved.marks = vec![(tracks[0].path.clone(), Marks { grid, ..Default::default() })];
+        app.insert(0, None, tracks);
+        app.open(&ctx, 0, app.lists[0].entries[0].id, true);
+        app.saved.desk = Desk::Drums;
+        app.saved.score.steps = [0; 6];
+        let (first, last) = [2usize, 5].map(|s| Id::unique(("step", 1usize, s))).map(|id| center(&ctx, &mut app, id)).into();
+        frame(&ctx, &mut app, SIZE, vec![Event::PointerMoved(first)]);
+        frame(&ctx, &mut app, SIZE, vec![press(first, true)]);
+        for i in 1..=6 {
+            frame(&ctx, &mut app, SIZE, vec![Event::PointerMoved(first.lerp(last, i as f32 / 6.0))]);
+        }
+        frame(&ctx, &mut app, SIZE, vec![press(last, false)]);
+        assert_eq!(app.saved.score.steps, [0, 0b111100, 0, 0, 0, 0]);
+        app.jam.drums = true;
+        app.decks[0].speed = 1.1;
+        run(&ctx, &mut app, &mut console, 1.0);
+        assert!((app.saved.score.bpm - 110.0).abs() < 0.01);
+        let groove = app.engine.as_ref().unwrap().groove.clone();
+        assert!(groove.lead.load(Ordering::Relaxed) == 1 && groove.step.load(Ordering::Relaxed) < 16);
+
+        app.saved.desk = Desk::Synth;
+        app.saved.score.latch = true;
+        let pad = center(&ctx, &mut app, Id::unique(("synth", 3usize)));
+        let click = |app: &mut Needledrop| {
+            frame(&ctx, app, SIZE, vec![Event::PointerMoved(pad)]);
+            frame(&ctx, app, SIZE, vec![press(pad, true)]);
+            app.sync_params();
+            frame(&ctx, app, SIZE, vec![press(pad, false)]);
+            app.sync_params();
+            groove.held.load(Ordering::Relaxed)
+        };
+        assert_eq!(click(&mut app), 1 << 3);
+        app.saved.score.chord = true;
+        app.sync_params();
+        assert_eq!(groove.held.load(Ordering::Relaxed), 0b10101 << 3);
+        assert_eq!(click(&mut app), 0);
+        app.show_view(View::Player);
+        app.sync_params();
+        assert!(!groove.drums.load(Ordering::Relaxed) && !app.jam.drums);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn every_window_size_lays_out() {
         for view in [View::Player, View::Mixer] {
@@ -2067,7 +2135,7 @@ mod tests {
                 app.saved.tab = tab;
                 app.settings_page = page;
                 app.rule = Some(Rule::default());
-                app.saved.desk = [Desk::Waves, Desk::Equalizer, Desk::Sampler][page % 3];
+                app.saved.desk = [Desk::Waves, Desk::Equalizer, Desk::Sampler, Desk::Drums, Desk::Synth][page];
                 app.stage = page == 1 && view == View::Player;
                 app.equalizer_open = true;
                 app.settings_open = true;

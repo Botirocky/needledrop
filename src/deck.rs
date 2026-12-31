@@ -1065,6 +1065,10 @@ impl Strip {
         }
     }
 
+    pub fn position(&self) -> f32 {
+        self.shared.position()
+    }
+
     pub fn queue(&mut self, stream: Option<Stream>, generation: u32) -> Option<Stream> {
         std::mem::replace(&mut self.queued, stream.map(|s| (s, generation))).map(|q| q.0)
     }

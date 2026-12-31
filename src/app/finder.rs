@@ -6,7 +6,15 @@ const SHOWN: usize = 9;
 
 type Run = fn(&mut Needledrop, &egui::Context);
 
-const COMMANDS: [(&str, &str, Run); 45] = [
+const COMMANDS: [(&str, &str, Run); 47] = [
+    ("Drum machine", "", |a, _| {
+        a.show_view(View::Mixer);
+        a.saved.desk = Desk::Drums;
+    }),
+    ("Synth in the key of the track", "", |a, _| {
+        a.show_view(View::Mixer);
+        a.saved.desk = Desk::Synth;
+    }),
     ("Stems: vocals, drums, bass, guitar, piano, other", "", |a, _| {
         a.show_view(View::Mixer);
         a.saved.desk = Desk::Stems;

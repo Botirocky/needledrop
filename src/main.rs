@@ -6,6 +6,7 @@ mod app;
 mod audio;
 mod deck;
 mod dsp;
+mod groove;
 mod ledger;
 mod library;
 mod media;

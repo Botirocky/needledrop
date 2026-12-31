@@ -4,10 +4,10 @@ use std::f32::consts::TAU;
 pub const NAMES: [&str; 8] = ["Air horn", "Siren", "Laser", "Riser", "Boom", "Clap", "Snare roll", "Rewind"];
 const RATE: u32 = 48000;
 
-struct Noise(u32);
+pub struct Noise(pub u32);
 
 impl Noise {
-    fn next(&mut self) -> f32 {
+    pub fn next(&mut self) -> f32 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 17;
         self.0 ^= self.0 << 5;
@@ -23,7 +23,7 @@ fn swell(t: f32, attack: f32, length: f32, release: f32) -> f32 {
     (t / attack).min(1.0) * ((length - t) / release).clamp(0.0, 1.0)
 }
 
-fn render(secs: f32, mut voice: impl FnMut(f32) -> [f32; 2]) -> Reel {
+pub fn render(secs: f32, mut voice: impl FnMut(f32) -> [f32; 2]) -> Reel {
     let mut frames: Vec<[f32; 2]> = (0..(secs * RATE as f32) as usize).map(|i| voice(i as f32 / RATE as f32)).collect();
     let top = frames.iter().flatten().fold(1e-6f32, |m, s| m.max(s.abs()));
     frames.iter_mut().flatten().for_each(|s| *s *= 0.8 / top);
